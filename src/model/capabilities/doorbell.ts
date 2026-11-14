@@ -8,8 +8,9 @@ import type { CapabilityModule, InboundSignal } from "./types.js";
 import type { MediaProvider } from "../../core/contracts.js";
 
 /** Wait for actual video delivery, then retain the active stream for the required 2.5-second wake window. */
-function waitForFlowingVideo(stream: Awaited<ReturnType<MediaProvider["live"]>>): Promise<void> {
+function waitForFlowingVideo(stream: Awaited<ReturnType<MediaProvider["live"]>>): Promise<() => void> {
   return new Promise((resolve, reject) => {
+    let active = true;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const timeout = setTimeout(() => fail(), 25_000);
     const cleanup = () => {
@@ -20,14 +21,19 @@ function waitForFlowingVideo(stream: Awaited<ReturnType<MediaProvider["live"]>>)
       stream.off?.("error", fail);
     };
     const fail = () => {
+      active = false;
       cleanup();
       reject(new Error("Quick response requires flowing video on an active stream"));
     };
     const onVideo = () => {
       if (settleTimer) return;
+      clearTimeout(timeout);
       settleTimer = setTimeout(() => {
-        cleanup();
-        resolve();
+        stream.off?.("video", onVideo);
+        resolve(() => {
+          cleanup();
+          if (!active) throw new Error("Quick response requires flowing video on an active stream");
+        });
       }, 2500);
     };
     stream.on("video", onVideo);
@@ -462,6 +468,7 @@ export const DOORBELL_MEMBERS = {
         if (rtc && (!Number.isInteger(voiceId) || voiceId < 0 || voiceId > 0xffffffff))
           throw new RangeError("Quick response requires an unsigned integer voice id");
         const engage = rtc || (opts.engage ?? true);
+        let checkStream: (() => void) | undefined;
         let stream: Awaited<ReturnType<MediaProvider["live"]>> | undefined;
         try {
           if (engage) {
@@ -479,9 +486,10 @@ export const DOORBELL_MEMBERS = {
                 `playQuickResponse could not engage a live stream (the doorbell only plays while live): ${e instanceof Error ? e.message : String(e)}`,
               );
             }
-            if (rtc) await waitForFlowingVideo(stream);
+            if (rtc) checkStream = await waitForFlowingVideo(stream);
             else await sleep(2500);
           }
+          checkStream?.();
           await sink.dispatch(setScalar(DOORBELL_CMD.QUICK_RESPONSE, voiceId, ctx, "direct-binary"));
           if (stream) await sleep(1500);
         } finally {

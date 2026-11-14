@@ -3973,7 +3973,10 @@ export class RtcCommandRouter {
     }
   }
 
-  /** Serialized SET_PAYLOAD query; notification replies are scoped to the current station owner and device channel. */
+  /** Queries with timed-out unsegmented replies cannot be reused on the same session. */
+  private readonly retiredPayloadQueries = new WeakMap<RtcSession, Set<string>>();
+
+  /** Serialized SET_PAYLOAD query; replies are scoped to the current station owner and device channel. */
   async payloadQuery(sn: string, subCmd: number, opts: { timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
     const timeoutMs = opts.timeoutMs ?? 15_000;
     if (
@@ -4030,6 +4033,7 @@ export class RtcCommandRouter {
       st = await this.stationSession(stationSn, accountId, identity, controller.signal);
       st.pendingExchanges++;
       const current = st;
+      const queryKey = `${channel}:${subCmd}`;
       return await this.workOwner(stationSn).enqueue({
         target: sn,
         kind: "read",
@@ -4044,6 +4048,8 @@ export class RtcCommandRouter {
             (this.deps.findDevice(sn)?.stationSn || sn) !== stationSn
           )
             throw new Error("RTC payload query owner changed");
+          if (this.retiredPayloadQueries.get(current.session)?.has(queryKey))
+            throw new Error("RTC payload query retired until session renewal");
           const segment = current.seg.next();
           return new Promise<Record<string, unknown>>((resolve, reject) => {
             const cleanup = () => {
@@ -4056,7 +4062,12 @@ export class RtcCommandRouter {
               reject(error);
             };
             const onClose = () => fail(new Error("RTC payload query session closed"));
-            const onAbort = () => fail(new Error("RTC payload query timed out"));
+            const onAbort = () => {
+              let retired = this.retiredPayloadQueries.get(current.session);
+              if (!retired) this.retiredPayloadQueries.set(current.session, (retired = new Set()));
+              retired.add(queryKey);
+              fail(new Error("RTC payload query timed out"));
+            };
             const onData = (packet: Buffer, link: number) => {
               const frame = parsePortalPacket(packet, link);
               if (!frame || this.sessions.get(stationSn) !== current || !ownsIdentity() || frame.channel !== channel)
@@ -4068,7 +4079,7 @@ export class RtcCommandRouter {
                 frame.segment === segment &&
                 frame.errCode !== 0
               )
-                return fail(new Error("RTC payload query rejected"));
+                return fail(new Error(`RTC payload query rejected: ${frame.errCode}`));
               if (
                 link !== PortalLinkType.NOTIFY ||
                 frame.commandId !== PORTAL_CMD_NOTIFY_PAYLOAD ||
@@ -4079,7 +4090,7 @@ export class RtcCommandRouter {
                 return;
               const data = frame.data as { payload?: unknown; code?: number } | undefined;
               if (typeof data?.code === "number" && data.code !== 0)
-                return fail(new Error("RTC payload query rejected"));
+                return fail(new Error(`RTC payload query rejected: ${data.code}`));
               if (!data?.payload || typeof data.payload !== "object" || Array.isArray(data.payload)) return;
               cleanup();
               resolve(data.payload as Record<string, unknown>);
@@ -4105,7 +4116,7 @@ export class RtcCommandRouter {
       clearTimeout(timer);
       if (st) {
         st.pendingExchanges--;
-        if (controller.signal.aborted) this.drop(stationSn, st);
+
         this.release(stationSn, st);
       }
     }

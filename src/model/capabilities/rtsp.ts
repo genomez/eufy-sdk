@@ -1,8 +1,9 @@
+import { isStation9000 } from "../device-family.js";
 import type { Command } from "../../core/contracts.js";
 import { asBool, enumLabels } from "../../core/util.js";
 
 import { setJson, setPayload, setScalar } from "./access.js";
-import { kindRoutable, method, propertiesOf, type Members, type Surface } from "./members.js";
+import { commandRoutable, method, propertiesOf, type Members, type Surface } from "./members.js";
 import type { AvailabilityContext, CapabilityModule, CommandContext, DecodedState, InboundSignal } from "./types.js";
 
 /** The state params this capability owns — its OWN vocabulary, used by no other capability. */
@@ -110,7 +111,10 @@ export type RtspActions = Surface<typeof RTSP_MEMBERS>;
 
 /** Whether the selected primary transport carries the scalar publish switch. */
 function publishable(ctx: AvailabilityContext): boolean {
-  return kindRoutable("set-param", ctx);
+  return (
+    !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) &&
+    commandRoutable(publishCommand(true, { channel: 0, paramIds: new Set(), ...ctx }), ctx)
+  );
 }
 
 /** The RTSP publish switch, both directions — a plain scalar, verified live on both topologies. */
@@ -152,6 +156,7 @@ export const RTSP_MEMBERS = {
   published: {
     param: RTSP_PARAM.STREAM_SWITCH,
     property: "rtspStream",
+    writeAvailable: publishable,
     type: "bool",
     kind: "boolean",
     provenance: "apk",

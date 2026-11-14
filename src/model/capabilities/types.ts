@@ -224,6 +224,8 @@ export interface DecodedState {
  * the manifest path and the command path.
  */
 export interface AvailabilityContext {
+  /** Latest observed parameter, without ACK-based composition state. */
+  readParameter?: (param: number) => unknown;
   /** Kinds refused by the selected primary transport; absent for unrestricted P2P. */
   refusedCommandKinds?: ReadonlySet<Command["kind"]>;
   /** Selected transport admission after capability routing. */
@@ -272,8 +274,8 @@ export interface AvailabilityContext {
 }
 
 export interface CommandContext extends AvailabilityContext {
-  /** Latest reported parameter value, read at command construction for composite writes. */
-  readParameter?: (param: number) => unknown;
+  /** Per-device serialization and acknowledged composition state. */
+  parameterWrites?: import("../parameter-writes.js").ParameterWrites;
   /** Device channel (0 for standalone, `device_channel` on a HomeBase). */
   channel: number;
   /** eufy DeviceType, when known. */

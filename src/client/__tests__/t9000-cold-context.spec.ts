@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Command } from "../../core/contracts.js";
+import type { Command, CommandReceipt } from "../../core/contracts.js";
 import type { EufyDevice } from "../../core/types.js";
 import { Device } from "../../model/device.js";
 import type { CommandContext } from "../../model/capabilities/types.js";
@@ -50,7 +50,10 @@ function fixture(stationModel = "T9000", model = "T8425", reported: Record<numbe
   };
   const internal = app as unknown as {
     registry: DeviceRegistry;
-    commandSinkFor(sn: string): { dispatch(command: Command): Promise<void> };
+    commandSinkFor(
+      sn: string,
+      invocation?: { receipt?: CommandReceipt },
+    ): { dispatch(command: Command): Promise<void> };
   };
   vi.spyOn(internal.registry, "record").mockResolvedValue(record);
   vi.spyOn(internal.registry, "list").mockReturnValue([camera, station]);
@@ -58,7 +61,7 @@ function fixture(stationModel = "T9000", model = "T8425", reported: Record<numbe
   const sent: Command[] = [];
   vi.spyOn(internal, "commandSinkFor").mockReturnValue({ dispatch: async (command) => void sent.push(command) });
   vi.spyOn(app.api, "post").mockRejectedValue(new Error("Unexpected network request"));
-  return { app, camera, sent, record };
+  return { app, camera, sent, record, internal };
 }
 
 async function expectColdSettings(device: Device, sent: Command[]) {
@@ -133,7 +136,7 @@ describe("station context on the first retained report", () => {
     const { app, camera, sent } = fixture("T9000", "T8214", { 1045: "1" });
     const device = await app.getDevice(camera.sn);
     const setter = device.camera?.()?.setRecordingQuality;
-    if (setter) await expect(setter(2)).rejects.toThrow(/valid reported capture config/);
+    expect(setter).toBeUndefined();
     expect(
       device
         .describe()
@@ -150,7 +153,8 @@ describe("station context on the first retained report", () => {
     expect(device.light!()!.setLightSchedule).toBeUndefined();
     expect(device.light!()!.setMotionLightDuration).toBeUndefined();
     expect(device.getProperty("unknown_1421")?.value).toBe(params[1421]);
-    expect(device.getProperty("unknown_1422")?.value).toBe(params[1422]);
+    expect(device.getProperty("motionActivateLight")?.value).toEqual(motion);
+    expect(device.getProperty("unknown_1422")).toBeUndefined();
     expect(
       device
         .describe()
@@ -175,4 +179,162 @@ describe("station context on the first retained report", () => {
       Buffer.from(JSON.stringify({ kind: "set-param", param: 1045, value: 1, form: "int-string", channel: 2 })),
     ]);
   });
+});
+
+describe("serialized composite writes through held and fresh handles", () => {
+  it("preserves prior ACKed fields across concurrent edits and fresh handles without changing observed reads", async () => {
+    const f = fixture();
+    const first = await f.app.getDevice(f.camera.sn);
+    const second = await f.app.getDevice(f.camera.sn);
+    await Promise.all([
+      first.light!()!.setMotionLightBrightness!(70),
+      second.light!()!.setMotionLightDuration!(45),
+      first.light!()!.setAutoSpotlight(false, { mode: 2 }),
+    ]);
+    expect(f.sent).toHaveLength(3);
+    expect(f.sent[2]).toMatchObject({ payload: { ...motion, brightness: 70, time: 45, enable: 0, mode: 2 } });
+    expect(first.light!()!.motionLightBrightness).toBe(50);
+    expect(second.light!()!.motionLightDuration).toBe(30);
+  });
+
+  it("does not compose a rejected change into the next write", async () => {
+    const f = fixture();
+    let reject = true;
+    vi.mocked(f.internal.commandSinkFor).mockReturnValue({
+      dispatch: async (command) => {
+        if (reject) {
+          reject = false;
+          throw new Error("rejected: -110");
+        }
+        f.sent.push(command);
+      },
+    });
+    const device = await f.app.getDevice(f.camera.sn);
+    const failure = device.light!()!.setMotionLightBrightness!(70).catch((error: unknown) => error);
+    const next = device.light!()!.setMotionLightDuration!(45);
+    expect(await failure).toBeInstanceOf(Error);
+    await next;
+    expect(f.sent).toEqual([expect.objectContaining({ payload: { ...motion, time: 45 } })]);
+  });
+
+  it.each([false, true])("a report supersedes an overlay, including before ACK: %s", async (duringAck) => {
+    const f = fixture();
+    const device = await f.app.getDevice(f.camera.sn);
+    if (duringAck)
+      vi.mocked(f.internal.commandSinkFor).mockReturnValue({
+        dispatch: async (command) => {
+          f.sent.push(command);
+          device.applyParams({ 1422: JSON.stringify({ ...motion, brightness: 80 }) });
+        },
+      });
+    if (duringAck)
+      device.bindActions(
+        {
+          ...context,
+          parameterWrites: (
+            f.internal as unknown as {
+              contextForRecord(sn: string, record: typeof f.record): CommandContext;
+            }
+          ).contextForRecord(f.camera.sn, f.record).parameterWrites,
+        },
+        f.internal.commandSinkFor(f.camera.sn),
+      );
+    await device.light!()!.setMotionLightBrightness!(70);
+    device.applyParams({ 1422: JSON.stringify({ ...motion, brightness: 80 }) });
+    await device.light!()!.setMotionLightDuration!(45);
+    expect(f.sent[1]).toMatchObject({ payload: { ...motion, brightness: 80, time: 45 } });
+  });
+
+  it("preserves reported sibling fields for queued schedule and capture writes", async () => {
+    const f = fixture();
+    const device = await f.app.getDevice(f.camera.sn);
+    await Promise.all([
+      device.light!()!.setLightSchedule!(JSON.stringify([{ start: "19:00" }])),
+      device.light!()!.setLightSchedule!(JSON.stringify([{ start: "20:00" }])),
+      device.camera!()!.setRecordingQuality!(2),
+      device.camera!()!.setRecordingQuality!(1),
+    ]);
+    const schedules = f.sent.filter((c) => c.kind === "set-payload" && c.cmd === 1421);
+    expect(schedules[1]).toMatchObject({ payload: { ...schedule, schedule: [{ start: "20:00" }] } });
+    const captures = f.sent.filter((c) => c.kind === "raw-text");
+    expect(captures).toHaveLength(2);
+    expect(JSON.parse(Buffer.from(captures[1]!.text, "base64").toString())).toEqual({
+      ...capture,
+      mode_0: { quality: 1 },
+    });
+  });
+
+  it.each(["bad", "{}", JSON.stringify({ ...capture, mode_1: [] })])(
+    "withholds recording setter for malformed report %s",
+    async (raw) => {
+      const f = fixture("T9000", "T8425", { ...params, 2731: raw });
+      const device = await f.app.getDevice(f.camera.sn);
+      expect(device.camera!()!.setRecordingQuality).toBeUndefined();
+      expect(
+        device
+          .describe()
+          .details.flatMap((d) => d.reads)
+          .find((r) => r.property === "recordingQuality")?.writable,
+      ).toBe(false);
+    },
+  );
+
+  it("retains published unknown schedule state on a device without light", async () => {
+    const f = fixture("T8030", "T8214", { 1045: "1", 1421: params[1421] });
+    const device = await f.app.getDevice(f.camera.sn);
+    expect(device.getProperty("unknown_1421")?.value).toBe(params[1421]);
+    expect(device.getProperty("lightScheduleConfig")).toBeUndefined();
+  });
+});
+
+it("preserves published retained state on a standalone floodlight", () => {
+  const device = Device.fromRecord("fixture-standalone", { model: "T8425", deviceType: 47, params });
+  device.bindActions({ ...context, stationModel: undefined, homeBaseAttached: false }, { dispatch: async () => {} });
+  expect(device.getProperty("motionActivateLight")?.value).toEqual(motion);
+  expect(device.getProperty("unknown_1421")?.value).toBe(params[1421]);
+  expect(device.getProperty("unknown_1422")).toBeUndefined();
+});
+
+it("updates recording write availability when a held device reports a new config shape", async () => {
+  const f = fixture();
+  const device = await f.app.getDevice(f.camera.sn);
+  expect(device.camera!()!.setRecordingQuality).toBeTypeOf("function");
+  device.applyParams({ 2731: "bad" });
+  expect(device.camera!()!.setRecordingQuality).toBeUndefined();
+  device.applyParams({ 2731: params[2731] });
+  expect(device.camera!()!.setRecordingQuality).toBeTypeOf("function");
+});
+
+it("advances generic property composition only for acknowledged receipts", async () => {
+  const f = fixture();
+  let reject = true;
+  vi.mocked(f.internal.commandSinkFor).mockImplementation((_sn, invocation) => ({
+    dispatch: async (command) => {
+      f.sent.push(command);
+      if (invocation)
+        invocation.receipt = {
+          status: reject ? "rejected" : "acknowledged",
+          sendAttempted: true,
+          effect: "unconfirmed",
+        };
+      reject = false;
+    },
+  }));
+  expect(await f.app.setPropertyWithReceipt(f.camera.sn, "motionLightBrightness", 70)).toMatchObject({
+    status: "rejected",
+  });
+  await f.app.setPropertyWithReceipt(f.camera.sn, "motionLightDuration", 45);
+  expect(f.sent[1]).toMatchObject({ payload: { ...motion, time: 45 } });
+  await f.app.setPropertyWithReceipt(f.camera.sn, "motionLightBrightness", 70);
+  await f.app.setPropertyWithReceipt(f.camera.sn, "motionLightDuration", 55);
+  expect(f.sent[3]).toMatchObject({ payload: { ...motion, brightness: 70, time: 55 } });
+});
+
+it("does not retain a composition snapshot merely from advertising a setter", async () => {
+  const f = fixture();
+  await f.app.getDevice(f.camera.sn);
+  f.record.params = { ...params, 1422: JSON.stringify({ ...motion, brightness: 90 }) };
+  const fresh = await f.app.getDevice(f.camera.sn);
+  await fresh.light!()!.setMotionLightDuration!(45);
+  expect(f.sent[0]).toMatchObject({ payload: { ...motion, brightness: 90, time: 45 } });
 });

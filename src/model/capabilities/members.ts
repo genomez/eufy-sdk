@@ -16,6 +16,7 @@
  *
  * @module model/capabilities/members
  */
+import { dispatchParameterCommand } from "../parameter-writes.js";
 import {
   observeCommand,
   type Command,
@@ -129,6 +130,10 @@ export interface ValueMember {
   requires?: readonly number[];
   /** Install the write only when this member's family-valid primary param or read alias was reported. */
   requiresRead?: true;
+  /** Keep the dictionary state when this context-specific member is unavailable. */
+  retainWhenUnavailable?: true;
+  /** A write requires a parseable reported config, independently of read availability. */
+  writeAvailable?: (ctx: AvailabilityContext) => boolean;
   /** Whether the primary read parameter carries this member on the current device family. */
   readAvailable?: (ctx: AvailabilityContext) => boolean;
   /**
@@ -932,6 +937,7 @@ export function commandRoutable(cmd: Command, ctx: AvailabilityContext): boolean
 
 /** Probe pure intent builders; unprobeable composite writes retain their runtime refusal path. */
 export function writeRoutable(m: ValueMember, ctx: CommandContext): boolean {
+  if (m.writeAvailable && !m.writeAvailable(ctx)) return false;
   if (!ctx.refusedCommandKinds && !ctx.acceptsCommand) return true;
   const domain = writeDomain(m);
   const values =
@@ -1023,7 +1029,7 @@ export function bindMembers<M extends Members>(members: M, deps: MemberDeps): Su
     const setter = m.writeAs ?? `set${name[0].toUpperCase()}${name.slice(1)}`;
     out[setter] = describedAction(describeWrite(name, m, reported, ctx), (value: boolean | number | string) => {
       try {
-        return sink.dispatch(memberWrite(name, m, value, ctx));
+        return dispatchParameterCommand(memberWrite(name, m, value, ctx), sink);
       } catch (e) {
         return Promise.reject(e);
       }

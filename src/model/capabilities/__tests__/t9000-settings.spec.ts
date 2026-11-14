@@ -47,7 +47,7 @@ describe("T9000 capture settings", () => {
   it.each([undefined, "bad", {}, [], { cur_mode: 0, mode_0: { quality: 2 } }, { ...config, mode_1: [] }])(
     "refuses a missing or malformed capture config",
     (raw) => {
-      expect(() => buildCommand("recordingQuality", 2, { ...ctx, readParameter: () => raw })).toThrow(/valid reported/);
+      expect(buildCommand("recordingQuality", 2, { ...ctx, readParameter: () => raw })).toBeUndefined();
     },
   );
   it("publishes resolution labels while retaining the active-mode read", () => {
@@ -147,8 +147,14 @@ describe("T9000 full floodlight configs", () => {
     );
     expect(() => buildCommand("lightSchedule", "[]", { ...ctx, readParameter: () => raw })).toThrow(/valid reported/);
   });
-  it.each(["{}", "bad", "null"])("refuses invalid schedule %s", (value) => {
-    expect(() => buildCommand("lightSchedule", value, { ...ctx, readParameter: () => motion })).toThrow(/JSON array/);
+  it.each(["{}", "bad", "null", "[null]", "[1]", "[true]", '["entry"]', "[[]]"])(
+    "refuses invalid schedule %s",
+    (value) => {
+      expect(() => buildCommand("lightSchedule", value, { ...ctx, readParameter: () => motion })).toThrow(/JSON array/);
+    },
+  );
+  it.each([-1, 1.5, NaN, Infinity, 256, 1e10])("refuses invalid motion mode %s", (value) => {
+    expect(() => buildCommand("motionLightMode", value, { ...ctx, readParameter: () => motion })).toThrow();
   });
   it("reads typed members from their single owner payload", () => {
     const { acts } = bind<LightActions>("light", ctx, { read: () => ({ value: motion }) });

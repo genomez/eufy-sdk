@@ -262,8 +262,7 @@ export class RtcLive {
   private strayLogged = 0;
   private width = 0;
   private height = 0;
-  private readonly onClose = () =>
-    this.fail(new Error(`rtc live ${this.opts.stationSn}#${this.opts.channel}: session closed`));
+  private readonly onClose = () => this.fail(new Error(`rtc live channel ${this.opts.channel}: session closed`));
 
   constructor(private readonly opts: RtcLiveOptions) {}
 
@@ -312,17 +311,17 @@ export class RtcLive {
     this.strayLogged = 0;
     this.parameterSets = { codec: "h265", vps: [], sps: [], pps: [] };
     this.firstFrame = setTimeout(() => {
-      this.fail(new Error(`rtc live ${this.opts.stationSn}#${this.opts.channel}: first IDR frame timed out`));
+      this.fail(new Error(`rtc live channel ${this.opts.channel}: first IDR frame timed out`));
     }, T9000Live.FIRST_FRAME_TIMEOUT_MS);
     this.firstFrame.unref?.();
     const sent = session.sendCommand(
       buildT9000StartLive({ accountId, channel: this.opts.channel, segment: this.startSegment }),
     );
-    logger?.info?.(`[rtc] ${this.opts.stationSn}#${this.opts.channel} live start sent=${sent}`);
-    if (!sent) throw new Error(`rtc live ${this.opts.stationSn}#${this.opts.channel}: command channel not open`);
+    logger?.info?.(`[rtc] channel ${this.opts.channel} live start sent=${sent}`);
+    if (!sent) throw new Error(`rtc live channel ${this.opts.channel}: command channel not open`);
     if (!this.started) throw new Error("RTC live session closed during start");
     this.keepalive = setInterval(() => {
-      if (!session.sendRaw(T9000_KEEPALIVE)) logger?.warn?.(`[rtc] ${this.opts.stationSn} keepalive not sent`);
+      if (!session.sendRaw(T9000_KEEPALIVE)) logger?.warn?.(`[rtc] keepalive not sent`);
     }, this.opts.keepaliveMs ?? T9000Live.KEEPALIVE_MS);
     this.keepalive.unref?.();
   }
@@ -345,7 +344,7 @@ export class RtcLive {
       /* the session may already be gone */
     }
     try {
-      logger?.info?.(`[rtc] ${this.opts.stationSn}#${this.opts.channel} live stopped`);
+      logger?.info?.(`[rtc] channel ${this.opts.channel} live stopped`);
     } finally {
       this.opts.onIdle?.();
     }
@@ -373,7 +372,7 @@ export class RtcLive {
     if (!header || header.paramLength > frame.length - PORTAL_HEADER_LENGTH) return;
     const p = parsePortalPacket(frame, linkType);
     if (!p) return;
-    const tag = `[rtc] ${this.opts.stationSn}#${this.opts.channel}`;
+    const tag = `[rtc] channel ${this.opts.channel}`;
     if (
       linkType === PortalLinkType.COMMAND &&
       p.isResponse === 1 &&
@@ -392,7 +391,7 @@ export class RtcLive {
     }
     const inner = (p.data ?? {}) as { cmd?: number; payload?: unknown };
     if (inner.cmd === 1366 || inner.cmd === 6246) {
-      this.opts.logger?.info?.(`${tag} hub notify ${inner.cmd} ${JSON.stringify(inner.payload ?? "").slice(0, 160)}`);
+      this.opts.logger?.info?.(`${tag} hub notify ${inner.cmd}`);
     }
   }
 
@@ -404,7 +403,7 @@ export class RtcLive {
       if (this.strayLogged < 3) {
         this.strayLogged++;
         this.opts.logger?.info?.(
-          `[rtc] ${this.opts.stationSn}#${this.opts.channel} media frame on cmd ${h.commandId} channel ${h.channel} (expected ${T9000Live.MEDIA} on ${this.mediaChannel}), ${h.paramLength}B`,
+          `[rtc] channel ${this.opts.channel} media frame on cmd ${h.commandId} channel ${h.channel} (expected ${T9000Live.MEDIA} on ${this.mediaChannel}), ${h.paramLength}B`,
         );
       }
       return;

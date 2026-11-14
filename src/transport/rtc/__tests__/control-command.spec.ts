@@ -46,18 +46,8 @@ describe("production RTC control bytes", () => {
     expect(make("x".repeat(140)).subarray(20)).toEqual(Buffer.alloc(128, 120));
     expect(() => make("")).toThrow(/non-empty/);
   });
-  it("carries bare JSON without a wrapper and injects only the authenticated account", () => {
-    const packet = buildRtcControlPacket(
-      { kind: "set-json-raw", cmd: 1271, data: { snooze_time: 30 }, channel: 2 },
-      "fixture",
-      2,
-      1,
-    );
-    expect(parsePortalHeader(packet)?.commandId).toBe(1271);
-    expect(packet.subarray(16).toString()).toBe('{"account_id":"fixture","snooze_time":30}');
-    expect(rtcCommandRoutable({ kind: "set-json-raw", cmd: 1271, data: { account_id: "override" }, channel: 2 })).toBe(
-      false,
-    );
+  it("refuses unverified bare JSON routes", () => {
+    expect(rtcCommandRoutable({ kind: "set-json-raw", cmd: 1271, data: { snooze_time: 30 }, channel: 2 })).toBe(false);
   });
   it("carries exact UTF-8 raw text including NUL, without identity or JSON encoding", () => {
     const text = "text\u0000é\n";
@@ -65,15 +55,18 @@ describe("production RTC control bytes", () => {
     expect(parsePortalHeader(packet)).toMatchObject({ commandId: 2731, paramLength: Buffer.byteLength(text) });
     expect(packet.subarray(16)).toEqual(Buffer.from(text));
   });
-  it.each([1286, 1718, 2731])("refuses string parameter %i in both binary layouts", (param) => {
-    for (const cmd of [
-      { kind: "set-param", param, value: 2, form: "direct-binary", channel: 2 },
-      { kind: "p2p-station-scalar", cmd: param, value: 2, channel: 2 },
-    ] as Command[]) {
-      expect(rtcCommandRoutable(cmd)).toBe(false);
-      expect(() => buildRtcControlPacket(cmd, "fixture", 2, 1)).toThrow(/not routable/);
-    }
-  });
+  it.each([1286, 1718, 2731])(
+    "protects C-string parameter %i (including bool 1286 and numeric 1718) in both binary layouts",
+    (param) => {
+      for (const cmd of [
+        { kind: "set-param", param, value: 2, form: "direct-binary", channel: 2 },
+        { kind: "p2p-station-scalar", cmd: param, value: 2, channel: 2 },
+      ] as Command[]) {
+        expect(rtcCommandRoutable(cmd)).toBe(false);
+        expect(() => buildRtcControlPacket(cmd, "fixture", 2, 1)).toThrow(/not routable/);
+      }
+    },
+  );
   it.each([-1, 1.5, NaN, Infinity, 0x100000000])("refuses invalid unsigned scalar %s", (value) => {
     expect(rtcCommandRoutable({ kind: "set-param", param: 1045, value, form: "auto", channel: 2 })).toBe(false);
   });
@@ -98,4 +91,16 @@ describe("production RTC control bytes", () => {
       payload: { value: 1, channel: 2 },
     });
   });
+});
+
+it.each([1015, 1145, 1235, 1246, 1410, 1280, 1281, 1282])(
+  "refuses unverified scalar %i in every new layout",
+  (param) => {
+    expect(rtcCommandRoutable({ kind: "set-param", param, value: 1, form: "direct-binary", channel: 2 })).toBe(false);
+    expect(rtcCommandRoutable({ kind: "p2p-station-scalar", cmd: param, value: 1, channel: 2 })).toBe(false);
+    expect(rtcCommandRoutable({ kind: "raw-text", cmd: param, text: "fixture", channel: 2 })).toBe(false);
+  },
+);
+it.each([1249, 1250, 1251])("refuses verified station scalar %i in the wrong layout", (param) => {
+  expect(rtcCommandRoutable({ kind: "set-param", param, value: 1, form: "direct-binary", channel: 2 })).toBe(false);
 });

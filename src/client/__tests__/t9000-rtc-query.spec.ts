@@ -9,7 +9,7 @@ import { buildPortalHeader, parsePortalHeader } from "../../transport/rtc/portal
 import { bind } from "../../model/capabilities/__tests__/bind.js";
 import type { DoorbellActions } from "../../model/capabilities/doorbell.js";
 
-function fixture() {
+function fixture(autoAck = true) {
   const station = {
     sn: "fixture-station-private",
     stationSn: "fixture-station-private",
@@ -34,16 +34,17 @@ function fixture() {
       session.isConnected = true;
       session.emit("connected");
     },
-    sendCommand(packet: Buffer) {
+    sendCommand(packet: Buffer): boolean {
       packets.push(packet);
       const header = parsePortalHeader(packet)!;
-      queueMicrotask(() =>
-        session.emit(
-          "commandData",
-          Buffer.concat([buildPortalHeader(header.commandId, 4, header.channel, header.segment, 1), Buffer.alloc(4)]),
-          1,
-        ),
-      );
+      if (autoAck)
+        queueMicrotask(() =>
+          session.emit(
+            "commandData",
+            Buffer.concat([buildPortalHeader(header.commandId, 4, header.channel, header.segment, 1), Buffer.alloc(4)]),
+            1,
+          ),
+        );
       return true;
     },
     close() {
@@ -120,7 +121,6 @@ describe("production RTC dispatch and query", () => {
   it.each([
     { kind: "set-param", param: 1045, value: 1, channel: 2, form: "direct-binary" },
     { kind: "p2p-station-scalar", cmd: 1249, value: 75, channel: 2 },
-    { kind: "set-json-raw", cmd: 1271, data: { snooze_time: 0 }, channel: 2 },
     { kind: "raw-text", cmd: 2731, text: "fixture-private-text", channel: 2 },
     { kind: "set-payload", cmd: 1422, payload: { latitude: "fixture-location-private" }, channel: 2 },
   ] as Command[])("executes and acknowledges $kind without identity in receipts or logs", async (command) => {
@@ -133,7 +133,9 @@ describe("production RTC dispatch and query", () => {
         receipt,
         f.router.getCommandDiagnostics(),
         f.logger.debug.mock.calls,
+        f.logger.info.mock.calls,
         f.logger.warn.mock.calls,
+        f.logger.error.mock.calls,
       ]);
       for (const secret of [
         f.target.sn,
@@ -175,7 +177,7 @@ describe("production RTC dispatch and query", () => {
       const body = Buffer.alloc(4);
       body.writeInt32LE(-110);
       f.session.emit("commandData", Buffer.concat([buildPortalHeader(1350, 4, 2, header.segment, 1), body]), 1);
-      expect(await result).toMatchObject({ message: "RTC payload query rejected" });
+      expect(await result).toMatchObject({ message: "RTC payload query rejected: -110" });
     } finally {
       f.router.close();
     }
@@ -262,7 +264,7 @@ describe("production RTC dispatch and query", () => {
       expect(error).toBeInstanceOf(Error);
       expect(String(error)).not.toContain(f.target.sn);
       expect(String(error)).not.toContain(f.station.sn);
-      if (reason === "timeout" || reason === "logout") expect(f.session.isConnected).toBe(false);
+      if (reason === "timeout" || reason === "logout") expect(f.session.isConnected).toBe(true);
     } finally {
       f.router.close();
     }
@@ -272,6 +274,98 @@ describe("production RTC dispatch and query", () => {
     try {
       await expect(f.router.payloadQuery(f.target.sn, 6237, { timeoutMs })).rejects.toThrow(/options/);
       expect(f.createSession).not.toHaveBeenCalled();
+    } finally {
+      f.router.close();
+    }
+  });
+});
+
+describe("query isolation and live privacy", () => {
+  it("retires only a timed-out query, preserving live media and queued commands", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    try {
+      const stream = await f.router.mediaProviderFor(f.target.sn).live();
+      const stopped = vi.fn();
+      stream.on("stop", stopped);
+      const query = f.router.payloadQuery(f.target.sn, 6237, { timeoutMs: 100 }).catch((e: unknown) => e);
+      await ready();
+      const queued = f.router.dispatchCommand(f.target.sn, {
+        kind: "set-param",
+        param: 1045,
+        value: 1,
+        form: "direct-binary",
+        channel: 2,
+      });
+      await ready();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await query).toBeInstanceOf(Error);
+      await queued;
+      expect(f.session.isConnected).toBe(true);
+      expect(stopped).not.toHaveBeenCalled();
+      expect(f.createSession).toHaveBeenCalledOnce();
+      expect(f.packets.map((p) => parsePortalHeader(p)!.commandId)).toContain(1045);
+      await expect(f.router.payloadQuery(f.target.sn, 6237)).rejects.toThrow(/retired/);
+      const unrelated = f.router.payloadQuery(f.target.sn, 6238);
+      await ready();
+      f.notify({ cmd: 6238 });
+      await unrelated;
+      stream.stop();
+    } finally {
+      f.router.close();
+    }
+  });
+
+  it("surfaces notification rejection codes", async () => {
+    const f = fixture();
+    try {
+      const query = f.router.payloadQuery(f.target.sn, 6237).catch((e: unknown) => e);
+      await ready();
+      f.notify({ code: -110 });
+      expect(await query).toMatchObject({ message: "RTC payload query rejected: -110" });
+    } finally {
+      f.router.close();
+    }
+  });
+
+  it.each(["close", "timeout", "reject", "send"])("keeps live logs and errors private: %s", async (reason) => {
+    vi.useFakeTimers();
+    const f = fixture(reason !== "reject");
+    const errors: string[] = [];
+    try {
+      if (reason === "send") vi.spyOn(f.session, "sendCommand").mockReturnValue(false);
+      try {
+        const stream = await f.router.mediaProviderFor(f.target.sn).live();
+        stream.on("error", (e) => errors.push(e.message));
+        await ready();
+        const notify = Buffer.from(JSON.stringify({ cmd: 1366, payload: { private: f.station.sn } }));
+        f.session.emit("commandData", Buffer.concat([buildPortalHeader(1351, notify.length, 2, 0), notify]), 3);
+        if (reason === "timeout") await vi.advanceTimersByTimeAsync(25000);
+        else if (reason === "close") f.session.close();
+        else if (reason === "reject") {
+          const header = parsePortalHeader(f.packets[0]!)!;
+          const body = Buffer.alloc(4);
+          body.writeInt32LE(-110);
+          f.session.emit("commandData", Buffer.concat([buildPortalHeader(1350, 4, 255, header.segment, 1), body]), 1);
+        }
+        stream.stop();
+      } catch (e) {
+        errors.push((e as Error).message);
+      }
+      const output = JSON.stringify([
+        errors,
+        ...[f.logger.debug, f.logger.info, f.logger.warn, f.logger.error].map((l) => l.mock.calls),
+      ]);
+      for (const secret of [
+        f.station.sn,
+        f.target.sn,
+        "fixture-account-private",
+        "fixture-user-private",
+        "fixture-token-private",
+      ])
+        expect(output).not.toContain(secret);
+      expect(f.logger.info).toHaveBeenCalled();
+      expect(errors.length).toBeGreaterThan(0);
     } finally {
       f.router.close();
     }

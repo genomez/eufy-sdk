@@ -78,3 +78,33 @@ describe("RTC quick-response playback timing", () => {
     expect(sent).toEqual([]);
   });
 });
+
+it("allows first video near the deadline to complete its full wake window", async () => {
+  vi.useFakeTimers();
+  const { acts, sent, stream } = fixture();
+  const work = acts.playQuickResponse(3);
+  await vi.advanceTimersByTimeAsync(24900);
+  stream.emit("video", {});
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(sent).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1500);
+  await work;
+  expect(stream.eventNames()).toEqual([]);
+});
+it("checks liveness again between the settle timer and command dispatch", async () => {
+  vi.useFakeTimers();
+  const { acts, sent, stream } = fixture();
+  const off = stream.off.bind(stream);
+  vi.spyOn(stream, "off").mockImplementation((event, listener) => {
+    const result = off(event, listener);
+    if (event === "video") queueMicrotask(() => stream.emit("stop"));
+    return result;
+  });
+  const result = acts.playQuickResponse(1).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(0);
+  stream.emit("video", {});
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(await result).toBeInstanceOf(Error);
+  expect(sent).toEqual([]);
+  expect(stream.eventNames()).toEqual([]);
+});

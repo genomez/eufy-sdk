@@ -38,6 +38,10 @@ const KNOWN_IDS = new Set<number>([
  * is built from rather than ungrounded. Each such entry says so beneath itself.
  */
 const KNOWN_UNLISTED = new Map<number, string>([
+  [
+    1421,
+    "light.lightSchedule — verified full config on T9000 only; kept out of the global dictionary to preserve published unknown_1421 retained state on other devices (diagnostics/t9000-command-encodings-20261114/COMMAND_STATUS.md)",
+  ],
   [1612, "motion.testMode — verified on the P2P path only, absent from the cloud record"],
   [
     11450,

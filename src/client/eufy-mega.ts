@@ -1,3 +1,4 @@
+import { ParameterWrites, dispatchParameterCommand } from "../model/parameter-writes.js";
 import { GuardConfirmationOwner, type GuardOperation } from "./guard-confirmation.js";
 import { guardModeRequest } from "../model/capabilities/arming.js";
 import { StateEvidenceOwner, type EvidenceIngress } from "./state-evidence.js";
@@ -188,7 +189,10 @@ export type {
 function rtcControlAdmission(command: Command): boolean {
   const scalar =
     command.kind === "set-param" ? command.param : command.kind === "p2p-station-scalar" ? command.cmd : undefined;
-  return rtcCommandRoutable(command) && (scalar === undefined || paramDef("security", scalar)?.type !== "string");
+  return (
+    (!RTC_CONTROL_COMMAND_KINDS.has(command.kind) && !RTC_REFUSED_COMMAND_KINDS.has(command.kind)) ||
+    (rtcCommandRoutable(command) && (scalar === undefined || paramDef("security", scalar)?.type !== "string"))
+  );
 }
 
 /** Ordinary portal intents that the RTC control serializer cannot carry. */
@@ -435,6 +439,8 @@ export class EufyMega extends EventEmitter {
    * this map must never be what keeps one alive.
    */
   private readonly liveDevices = new Map<string, WeakRef<Device>>();
+  /** Shared per-device composite-write ownership across fresh model handles. */
+  private readonly parameterWrites = new Map<string, ParameterWrites>();
   /** Every returned model's parent projection, including older references for the same serial. */
   private readonly stationContextDevices = new Set<WeakRef<Device>>();
   /** Serialized state-transition transactions keyed by device and reflected member. */
@@ -589,6 +595,8 @@ export class EufyMega extends EventEmitter {
   private recordStateEvidence(sn: string, params: RawParams, ingress: EvidenceIngress, onlyMissing = false): void {
     if (typeof sn !== "string" || !sn) return;
     const owner = this.evidenceOwner();
+    if (!onlyMissing && ingress.source !== "snapshot")
+      for (const [id, value] of Object.entries(params)) this.parameterWrites.get(sn)?.observe(Number(id), value);
     for (const [id, value] of Object.entries(params))
       if (!onlyMissing || !owner.matches(sn, Number(id), String(value)))
         owner.record(
@@ -1144,6 +1152,7 @@ export class EufyMega extends EventEmitter {
     const scope = JSON.stringify([this.realtimeEpoch, this.mega.auth?.userId ?? null]);
     if (scope !== this.deviceParamRevisionScope) {
       this.deviceParamRevisions.clear();
+      for (const writes of this.parameterWrites.values()) writes.reset();
       this.deviceParamRevisionScope = scope;
     }
     let revisions = this.deviceParamRevisions.get(sn);
@@ -4391,7 +4400,11 @@ export class EufyMega extends EventEmitter {
       }
       if (options?.correction === true) this.lateContrary.prepareCorrection(sn, ordinal, value);
       observation?.mark("dispatch_preparation");
-      await this.commandSinkFor(sn, invocation).dispatch(cmd);
+      await dispatchParameterCommand(
+        cmd,
+        this.commandSinkFor(sn, invocation),
+        () => !invocation.receipt || invocation.receipt.status === "acknowledged",
+      );
       if (invocation.receipt && !invocation.transportAttempted)
         this.cameraHealthIngress.command(sn)?.finish(invocation.receipt);
       return (
@@ -4479,6 +4492,13 @@ export class EufyMega extends EventEmitter {
         ? await this.fetchDpCatalog(rec.model)
         : undefined;
     return this.contextForRecord(sn, rec, dpCatalog);
+  }
+
+  /** Share composition ownership across fresh handles for the same device. */
+  private parameterWritesFor(sn: string): ParameterWrites {
+    let writes = this.parameterWrites.get(sn);
+    if (!writes) this.parameterWrites.set(sn, (writes = new ParameterWrites()));
+    return writes;
   }
 
   /** Parent family facts from the same cached station link used by command routing; no I/O. */
@@ -4574,6 +4594,7 @@ export class EufyMega extends EventEmitter {
       homeBaseAttached: !!rec.parentSn && rec.parentSn !== sn,
       ...this.parentStationContext(dev),
       readParameter: (param) => rec.params[param],
+      parameterWrites: this.parameterWritesFor(sn),
       dpCatalog: resolved.codec === "vacuum" || resolved.codec === "mower" ? dpCatalog : undefined,
     };
   }
@@ -4749,6 +4770,7 @@ export class EufyMega extends EventEmitter {
     this.propertyPreparations.clear();
     this.commandIntents.close();
     this.realtimeEpoch++;
+    for (const writes of this.parameterWrites.values()) writes.reset();
     this.guardOwner();
     this.cloudPollInFlight = 0;
     this.lateContrary.close();

@@ -1,3 +1,5 @@
+import type { Command } from "../../core/contracts.js";
+import { T9000_VERIFIED_CONTROL_LAYOUTS } from "../../transport/rtc/control-command.js";
 import { vi } from "vitest";
 import { EufyMega } from "../eufy-mega.js";
 import type { DeviceRegistry } from "../device-registry.js";
@@ -129,4 +131,128 @@ describe("setter admission after device routing", () => {
     expect(bind<CameraActions>("camera", p2p).acts.setPrivacy).toBeTypeOf("function");
     expect(bind<LightActions>("light", p2p).acts.set).toBeTypeOf("function");
   });
+});
+
+function facadeContext(stationTarget = false) {
+  const app = new EufyMega({ email: "fixture@example.com", password: "synthetic", autoRealtime: false });
+  const reported = Object.fromEntries(
+    [
+      1101, 1011, 1015, 1035, 1045, 1145, 1207, 1214, 1230, 1235, 1240, 1241, 1246, 1249, 1250, 1251, 1281, 1400, 1401,
+      1403, 1410, 1702, 1703, 1704, 1705, 1706, 1708,
+    ].map((id) => [id, "1"]),
+  );
+  const station = {
+    sn: "fixture-station",
+    stationSn: "fixture-station",
+    model: "T9000",
+    raw: { device_type: 27 },
+  } as EufyDevice;
+  const camera = {
+    sn: "fixture-camera",
+    stationSn: station.sn,
+    model: "T8425",
+    raw: { device_type: 47, device_channel: 2 },
+  } as EufyDevice;
+  const target = stationTarget ? station : camera;
+  const rec = {
+    model: target.model,
+    deviceType: stationTarget ? 27 : 47,
+    parentSn: stationTarget ? undefined : station.sn,
+    params: reported,
+  };
+  const internal = app as unknown as {
+    registry: DeviceRegistry;
+    contextForRecord(sn: string, record: typeof rec): CommandContext;
+  };
+  vi.spyOn(internal.registry, "list").mockReturnValue([camera, station]);
+  vi.spyOn(internal.registry, "require").mockReturnValue(target);
+  const context = internal.contextForRecord(target.sn, rec);
+  const device = Device.fromRecord(target.sn, rec);
+  device.bindActions(context, { dispatch: async () => {} });
+  return { context, device };
+}
+
+it.each([false, true])("real facade withholds unverified setters on station target=%s", (stationTarget) => {
+  try {
+    const { context, device } = facadeContext(stationTarget);
+    if (stationTarget) {
+      expect(device.siren!()!.setAlarmVolume).toBeUndefined();
+    } else {
+      expect(device.rtsp!()!.setPublished).toBeUndefined();
+      expect(device.rtsp!()!.publish).toBeUndefined();
+      expect(device.rtsp!()!.withdraw).toBeUndefined();
+      expect(device.camera!()!.setAntiTheftDetection).toBeUndefined();
+      expect(device.light!()!.setColorTemp).toBeUndefined();
+      expect(device.battery!()!.setWorkingMode).toBeUndefined();
+      expect(
+        device
+          .describe()
+          .details.flatMap((d) => d.reads)
+          .find((r) => r.property === "rtspStream")?.writable,
+      ).toBe(false);
+    }
+    for (const param of [1015, 1145, 1235, 1246, 1410])
+      expect(
+        context.acceptsCommand!({
+          kind: "set-param",
+          param,
+          value: 1,
+          form: "direct-binary",
+          channel: context.channel,
+        }),
+      ).toBe(false);
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+it.each([false, true])(
+  "real facade offers every allowlisted parameter with its verified layout, station=%s",
+  (stationTarget) => {
+    try {
+      const { context } = facadeContext(stationTarget);
+      for (const [layout, params] of Object.entries(T9000_VERIFIED_CONTROL_LAYOUTS)) {
+        for (const param of params) {
+          const command: Command =
+            layout === "direct-binary"
+              ? { kind: "set-param", param, value: 1, form: "direct-binary", channel: context.channel }
+              : layout === "station-132"
+                ? { kind: "p2p-station-scalar", cmd: param, value: 1, channel: context.channel }
+                : { kind: "raw-text", cmd: param, text: "fixture", channel: context.channel };
+          const members = {
+            setting: { param, type: "number", kind: "scalar", description: "Fixture setting", write: () => command },
+          } satisfies Members;
+          const actions = bindMembers(members, {
+            ctx: context,
+            sink: { dispatch: async () => {} },
+            read: () => undefined,
+          });
+          expect(actions.setSetting, `${param}:${layout}`).toBeTypeOf("function");
+        }
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it("does not hide ff09, mqtt-dp or aiot-dp writes routed outside the RTC portal", () => {
+  try {
+    const { context } = facadeContext();
+    const commands: Command[] = [
+      { kind: "ff09-setting-toggle", adminUserId: "fixture", deviceSn: "fixture", settingId: 1, value: true },
+      { kind: "mqtt-dp", mqttCmdCode: 1, cmdCode: 1, fields: [] },
+      { kind: "aiot-dp", dp: 1, value: true },
+    ];
+    for (const command of commands) {
+      const members = {
+        setting: { type: "number", kind: "scalar", description: "Fixture setting", write: () => command },
+      } satisfies Members;
+      expect(
+        bindMembers(members, { ctx: context, sink: { dispatch: async () => {} }, read: () => undefined }).setSetting,
+      ).toBeTypeOf("function");
+    }
+  } finally {
+    vi.restoreAllMocks();
+  }
 });

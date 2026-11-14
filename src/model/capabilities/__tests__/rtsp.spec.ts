@@ -14,7 +14,7 @@ const ctx = {
 
 describe("rtsp capability module", () => {
   it("gates publish writes on transport reach while preserving reads", () => {
-    const attached = { ...ctx, stationModel: "T9000", refusedCommandKinds: new Set(["set-param"] as const) };
+    const attached = { ...ctx, stationModel: "T9000" };
     const { acts } = bind<RtspActions>("rtsp", attached);
     expect(acts.publish).toBeUndefined();
     expect(acts.withdraw).toBeUndefined();

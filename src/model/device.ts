@@ -14,6 +14,7 @@
  * @module model/device
  */
 
+import { ParameterWrites } from "./parameter-writes.js";
 import type {
   Capability,
   CachedDeviceEvidence,
@@ -46,6 +47,7 @@ import {
   accessorNamesFor,
   describeCapabilities,
   claimedParams,
+  writeAvailability,
   mergeProperties,
   STATION_OWNED_CAPABILITIES,
   type DeviceActionMap,
@@ -378,7 +380,7 @@ export class Device {
    */
   private bound = false;
   /** Bound context and optional synchronous payload decoder for scalar cached reads. */
-  private propertyReadContext: AvailabilityContext = {};
+  private propertyReadContext: AvailabilityContext = { readParameter: (param) => this.readBoundParameter(param) };
   /** Supplied read-context membership, separate from retained evidence used to install getters. */
   private diagnosticReadParamIds = new Set<number>();
   private propertyRawDp?: RawDpCodec;
@@ -437,7 +439,9 @@ export class Device {
         if (!byParam.has(a.paramType)) byParam.set(a.paramType, { spec: p, invert: a.invert ?? false });
     }
     this.specByParam = byParam;
-    this.withheld = new Set([...claimedParams(resolved.capabilities)].filter((pt) => !byParam.has(pt)));
+    this.withheld = new Set(
+      [...claimedParams(resolved.capabilities, this.stationContext)].filter((pt) => !byParam.has(pt)),
+    );
     this.namespace = namespaceForCodec(resolved.codec);
     this.installAccessors();
   }
@@ -521,8 +525,12 @@ export class Device {
     };
     this.reresolve({});
     for (const [name, stored] of this.state) {
-      if (name !== `${UNKNOWN_PARAM_PREFIX}${stored.paramType}` || !this.specByParam.has(stored.paramType)) continue;
-      this.applyParams({ [stored.paramType]: String(stored.value) }, stored.ts);
+      const resolvedName = this.specByParam.get(stored.paramType)?.spec.name;
+      if (!resolvedName || name === resolvedName) continue;
+      this.applyParams(
+        { [stored.paramType]: typeof stored.value === "object" ? JSON.stringify(stored.value) : String(stored.value) },
+        stored.ts,
+      );
       this.state.delete(name);
     }
   }
@@ -537,6 +545,9 @@ export class Device {
     this.reportedIds.set(namespace, ids);
   }
 
+  /** Composite ownership for a model bound without a facade-owned coordinator. */
+  private readonly parameterWrites = new ParameterWrites();
+
   /** Read retained raw parameter state without invoking getters or the freshness policy. */
   private readonly readBoundParameter = (param: number): unknown => {
     const spec = this.specByParam.get(param)?.spec;
@@ -550,6 +561,7 @@ export class Device {
       ...ctx,
       ...this.stationContext,
       readParameter: this.readBoundParameter,
+      parameterWrites: ctx.parameterWrites ?? this.parameterWrites,
       codec: this.codec,
       model: this.recordFacts.model,
       deviceType: this.recordFacts.deviceType,
@@ -582,7 +594,7 @@ export class Device {
   }
 
   /** Rebuild with the current record facts and existing providers, leaving every stored value untouched. */
-  private rebuildBinding(): void {
+  private rebuildBinding(force = false): void {
     if (!this.binding) return;
     const previous = this.binding.ctx;
     const ctx = this.bindingContext(previous);
@@ -594,7 +606,7 @@ export class Device {
           capabilities: value.capabilities ? [...value.capabilities].sort() : undefined,
         }).filter(([, fact]) => fact !== undefined),
       );
-    if (structuralEqual(comparable(previous), comparable(ctx))) return;
+    if (!force && structuralEqual(comparable(previous), comparable(ctx))) return;
     this.binding = { ...this.binding, ctx };
     this.propertyReadContext = ctx;
     this.actionMap = buildActions(this.capabilities, this.binding);
@@ -1110,11 +1122,13 @@ export class Device {
    * @returns the list of property names whose value changed.
    */
   applyParams(params: RawParams, ts: number = Date.now()): string[] {
+    const writableBefore = this.binding ? writeAvailability(this.capabilities, this.binding.ctx) : undefined;
     this.rememberReported(this.namespace, params);
     const changed: string[] = [];
     for (const [rawKey, rawVal] of Object.entries(params)) {
       const pt = Number(rawKey);
       if (!Number.isFinite(pt)) continue;
+      (this.binding?.ctx.parameterWrites ?? this.parameterWrites).observe(pt, rawVal);
       // Naming precedence: a capability's PropertySpec (curated) → the param dictionary (all
       // known ids in this namespace) → `unknown_<pt>` passthrough (never dropped). The dict def is
       // always consulted (even when a capability spec exists) because `encoding` lives there.
@@ -1136,6 +1150,8 @@ export class Device {
       this.state.set(name, { name, paramType: pt, value, ts });
       if (changedVal) changed.push(name);
     }
+    if (this.binding && !structuralEqual(writableBefore, writeAvailability(this.capabilities, this.binding.ctx)))
+      this.rebuildBinding(true);
     return changed;
   }
 

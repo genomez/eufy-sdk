@@ -189,14 +189,28 @@ export const CAPABILITY_MODULES = Object.fromEntries(MODULES.map((m) => [m.capab
  * a family does not carry. Read-aliases count, since a member reads them under its own name.
  * @internal
  */
-export function claimedParams(caps: Capability[]): Set<number> {
+export function claimedParams(caps: Capability[], ctx: AvailabilityContext = {}): Set<number> {
   const claimed = new Set<number>();
   for (const cap of caps)
     for (const spec of getCapabilityModule(cap)?.properties ?? []) {
+      const member = Object.values(getCapabilityModule(cap)?.members ?? {}).find(
+        (m) => "type" in m && m.param === spec.paramType,
+      );
+      if (member && "type" in member && member.retainWhenUnavailable && member.available && !member.available(ctx))
+        continue;
       claimed.add(spec.paramType);
       for (const alias of spec.readAliases ?? []) claimed.add(alias.paramType);
     }
   return claimed;
+}
+
+/** Current evidence-dependent write gates, in stable member order. @internal */
+export function writeAvailability(caps: readonly Capability[], ctx: AvailabilityContext): boolean[] {
+  return caps.flatMap((cap) =>
+    Object.values(getCapabilityModule(cap)?.members ?? {}).flatMap((member) =>
+      "type" in member && member.writeAvailable ? [member.writeAvailable(ctx)] : [],
+    ),
+  );
 }
 
 /**
@@ -945,7 +959,7 @@ function memberCommand(
     if (member.unverified) {
       throw new Error(`${m.capability}: ${name} write wire unverified — confirm it on a device before sending`);
     }
-    if (!member.write || !installs(member, ctx)) continue;
+    if (!member.write || !installs(member, ctx) || (member.writeAvailable && !member.writeAvailable(ctx))) continue;
     const cmd = memberWrite(name, member, claims ? value : (aliased as boolean | number | string), ctx);
     if (!commandRoutable(cmd, ctx)) continue;
     return cmd;
@@ -1153,7 +1167,7 @@ export function scalarPropertySpec(
   const entry = propertyMember(capabilities, spec, ctx);
   if (!entry) return { ...spec, unexposed: true };
   const projected = scalarSpec(spec, entry.member);
-  if (ctx.refusedCommandKinds || ctx.acceptsCommand)
+  if (entry.member.writeAvailable || ctx.refusedCommandKinds || ctx.acceptsCommand)
     projected.writable =
       entry.member.writtenElsewhere === true ||
       (entry.member.write !== undefined &&

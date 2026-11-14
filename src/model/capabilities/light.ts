@@ -1,5 +1,6 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-16. */
-import { configObject } from "./config-value.js";
+import { dispatchParameterCommand } from "../parameter-writes.js";
+import { configObject, parameterCommand } from "./config-value.js";
 import { asBool, clamp } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
 import { isFloodLight, isStation9000, WALL_LIGHT_TYPES } from "../device-family.js";
@@ -253,28 +254,31 @@ function rtcFloodlight(ctx: import("./types.js").AvailabilityContext): boolean {
 
 /** Replace only existing requested fields, preserving every other reported setting verbatim. */
 function lightConfigCommand(param: number, patch: Record<string, unknown>, ctx: CommandContext): Command {
-  const cfg = configObject(ctx.readParameter?.(param));
-  if (
-    Object.entries(patch).some(
-      ([key, value]) =>
-        ["enable", "brightness", "mode", "time"].includes(key) &&
-        (typeof value !== "number" ||
-          !Number.isInteger(value) ||
-          value < 0 ||
-          (key === "enable" && value > 1) ||
-          (key === "brightness" && (value < 1 || value > 100)) ||
-          (key === "time" && value < 1)),
+  return parameterCommand(param, ctx, (raw) => {
+    const cfg = configObject(raw);
+    if (
+      Object.entries(patch).some(
+        ([key, value]) =>
+          ["enable", "brightness", "mode", "time"].includes(key) &&
+          (typeof value !== "number" ||
+            !Number.isInteger(value) ||
+            value < 0 ||
+            (key === "enable" && value > 1) ||
+            (key === "brightness" && (value < 1 || value > 100)) ||
+            (key === "time" && value < 1) ||
+            (key === "mode" && value > 255)),
+      )
     )
-  )
-    throw new RangeError("Invalid light setting value");
-  if (
-    !cfg ||
-    Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)) ||
-    !Array.isArray(cfg.schedule) ||
-    (param === 1422 && ["enable", "brightness", "mode", "time"].some((key) => typeof cfg[key] !== "number"))
-  )
-    throw new Error("Light setting requires a valid reported full config with the requested fields");
-  return setPayload(param, { ...cfg, ...patch }, ctx, 0);
+      throw new RangeError("Invalid light setting value");
+    if (
+      !cfg ||
+      Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)) ||
+      !Array.isArray(cfg.schedule) ||
+      (param === 1422 && ["enable", "brightness", "mode", "time"].some((key) => typeof cfg[key] !== "number"))
+    )
+      throw new Error("Light setting requires a valid reported full config with the requested fields");
+    return setPayload(param, { ...cfg, ...patch }, ctx, 0);
+  });
 }
 
 /** Read only a reported finite numeric field from a composite light configuration. */
@@ -297,7 +301,17 @@ function schedulePatch(value: boolean | number | string): unknown[] {
   } catch {
     throw new Error("Light schedule must be a JSON array");
   }
-  if (!Array.isArray(parsed)) throw new Error("Light schedule must be a JSON array");
+  if (
+    !Array.isArray(parsed) ||
+    parsed.some(
+      (entry) =>
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry) ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(entry)),
+    )
+  )
+    throw new Error("Light schedule must be a JSON array of plain objects");
   return parsed;
 }
 
@@ -320,6 +334,7 @@ export const LIGHT_MEMBERS = {
     kind: "boolean",
     decodedKind: "boolean",
     requiresRead: true,
+    retainWhenUnavailable: true,
     provenance: "verified",
     available: rtcFloodlight,
     decode: (raw) => lightConfigBool(raw, "enable"),
@@ -371,6 +386,7 @@ export const LIGHT_MEMBERS = {
     provenance: "verified",
     available: rtcFloodlight,
     min: 0,
+    max: 255,
     decode: (raw) => lightConfigNumber(raw, "mode"),
     description: "Motion-activated spotlight scheduling mode, as reported by the device.",
     write: (v, ctx) => lightConfigCommand(1422, { mode: Number(v) }, ctx),
@@ -382,6 +398,7 @@ export const LIGHT_MEMBERS = {
     kind: "text",
     decodedKind: "text",
     requiresRead: true,
+    retainWhenUnavailable: true,
     provenance: "verified",
     available: rtcFloodlight,
     decode: (raw) => {
@@ -546,7 +563,7 @@ export const LIGHT: CapabilityModule = {
       on: () => dispatchSwitch(true),
       off: () => dispatchSwitch(false),
       setAutoSpotlight: (on: boolean, opts?: AutoSpotlightOptions) =>
-        sink.dispatch(
+        dispatchParameterCommand(
           rtcFloodlight(ctx)
             ? lightConfigCommand(
                 1422,
@@ -559,6 +576,7 @@ export const LIGHT: CapabilityModule = {
                 ctx,
               )
             : autoSpotlightCommand(asBool(on), ctx, opts),
+          sink,
         ),
     };
   },

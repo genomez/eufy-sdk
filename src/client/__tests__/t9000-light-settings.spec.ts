@@ -73,7 +73,6 @@ describe("T9000 attached light command families", () => {
   it.each([
     ["brightness", 50, 1401, 50],
     ["spotlightEnabled", true, 1403, 1],
-    ["colorTemp", 50, 1410, 50],
   ] as const)("%s is carried as the mapped direct-binary scalar", async (name, value, param, scalar) => {
     const f = fixture();
     try {

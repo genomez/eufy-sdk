@@ -8,9 +8,18 @@ export const RTC_CONTROL_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set([
   "p2p-station-scalar",
   "set-json",
   "set-payload",
-  "set-json-raw",
   "raw-text",
 ]);
+
+/**
+ * Live-verified layouts from diagnostics/t9000-command-encodings-20261114/COMMAND_STATUS
+ * (2026-11-14). Admission is per parameter AND layout; unlisted new routes stay read-only.
+ */
+export const T9000_VERIFIED_CONTROL_LAYOUTS = {
+  "direct-binary": [1011, 1035, 1045, 1207, 1214, 1230, 1240, 1241, 1401, 1403, 1702, 1703, 1704, 1705, 1706, 1708],
+  "station-132": [1249, 1250, 1251],
+  "raw-text": [2731],
+} as const;
 
 /** String-valued parameters must never be encoded as binary scalars. */
 const STRING_PARAMS = new Set([1286, 1718, 2731]);
@@ -27,11 +36,21 @@ export function rtcCommandRoutable(cmd: Command): cmd is RtcControlCommand {
   const id = "param" in cmd ? cmd.param : "cmd" in cmd ? cmd.cmd : undefined;
   if (id === undefined || !Number.isInteger(id) || id < 0 || id > 65535) return false;
   if (cmd.kind === "set-param" && cmd.form === "int-string") return false;
-  if (cmd.kind === "set-json-raw" && Object.hasOwn(cmd.data, "account_id")) return false;
-  if (cmd.kind === "raw-text" && typeof cmd.text !== "string") return false;
+  if (cmd.kind === "set-json-raw") return false;
+  if (cmd.kind === "raw-text")
+    return (
+      typeof cmd.text === "string" && (T9000_VERIFIED_CONTROL_LAYOUTS["raw-text"] as readonly number[]).includes(id)
+    );
   if (cmd.kind === "set-param" || cmd.kind === "p2p-station-scalar") {
     const param = cmd.kind === "set-param" ? cmd.param : cmd.cmd;
-    return !STRING_PARAMS.has(param) && Number.isInteger(cmd.value) && cmd.value >= 0 && cmd.value <= 0xffffffff;
+    const layout = cmd.kind === "set-param" ? "direct-binary" : "station-132";
+    return (
+      (T9000_VERIFIED_CONTROL_LAYOUTS[layout] as readonly number[]).includes(param) &&
+      !STRING_PARAMS.has(param) &&
+      Number.isInteger(cmd.value) &&
+      cmd.value >= 0 &&
+      cmd.value <= 0xffffffff
+    );
   }
   return true;
 }
