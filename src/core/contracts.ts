@@ -422,6 +422,7 @@ const COMMAND_OBSERVATION = Symbol("command-observation");
  * from the device record — nothing transport- or route-specific lives in the intent.
  */
 export type Command =
+  | { kind: "raw-text"; cmd: number; text: string; channel: number }
   | { kind: "set-param"; param: number; value: number; form: ScalarForm; channel: number }
   | { kind: "set-json"; param: number; data: Record<string, unknown>; channel: number }
   // `set-json-raw` differs from `set-json` in ONE way: the wire's outer P2P command IS `cmd` itself
@@ -691,6 +692,8 @@ export interface StreamBudgetNotice {
  * importing transport. The concrete `LiveStream` is assignable to this.
  */
 export interface LiveStreamHandle {
+  /** Remove a media listener when an orchestration finishes. */
+  off?(event: string, listener: (...args: any[]) => void): this;
   start(): this;
   stop(): void;
   /**

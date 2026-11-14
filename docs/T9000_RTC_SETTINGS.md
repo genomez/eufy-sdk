@@ -1,0 +1,68 @@
+# T9000 RTC settings in experimental.16
+
+These changes apply to HomeBase S1 (T9000) control sessions and their attached devices. Other stations retain their existing P2P command bodies, encryption selection, and replay behavior. This is local SDK implementation; no device acceptance was performed for this revision.
+
+## Public settings surface
+
+Use `Device.describe().details` to discover installed reads, actions, kinds, labels, and `writable` flags. A missing setter means the selected transport cannot carry the routed intent or the required evidence is absent. Retained reads remain available. The fluent getters remain the source for fields borrowed from a composite parameter; those fields do not each allocate a separate stored property.
+
+| Capability member             | Setter                             | Kind / values                        | T9000 behavior                                                                                                             |
+| ----------------------------- | ---------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `camera.statusLed`            | `setStatusLed(boolean)`            | boolean                              | Direct-binary 1045, 1 = on. Doorbells retain 1350/1716.                                                                    |
+| `camera.recordingQuality`     | `setRecordingQuality(tierOrName)`  | enum: 1 = 720P, 2 = 1080P, 3 = 3K    | Exact raw-text 2731 containing base64 JSON. Numeric tiers and the three labels are accepted. 720P is untested on hardware. |
+| `light.brightness`            | `setBrightness(number)`            | percent, 1–100                       | Direct-binary 1401.                                                                                                        |
+| `light.spotlightEnabled`      | `setEnabled(boolean)`              | boolean                              | Direct-binary 1403.                                                                                                        |
+| `light.motionLightEnabled`    | `setMotionLightEnabled(boolean)`   | boolean                              | Full 1350/1422 config, updates `enable`.                                                                                   |
+| `light.motionLightDuration`   | `setMotionLightDuration(number)`   | seconds, positive integer            | Full 1350/1422 config, updates `time`.                                                                                     |
+| `light.motionLightBrightness` | `setMotionLightBrightness(number)` | percent, integer 1–100               | Full 1350/1422 config, updates `brightness`.                                                                               |
+| `light.motionLightMode`       | `setMotionLightMode(number)`       | scalar, nonnegative integer          | Full 1350/1422 config, updates the existing `mode`; no unevidenced mode labels.                                            |
+| `light.lightSchedule`         | `setLightSchedule(string)`         | text: JSON array of schedule entries | Full 1350/1421 config, replaces only the existing `schedule` array. No inferred schedule-entry schema.                     |
+
+The motion-light and schedule members require a T9000-attached floodlight and reported backing parameters. Writes refuse absent, malformed, or unsupported config shapes. Configs may be reported as objects, JSON, or up to two base64 wrappers. Motion-light writes require the reported `enable`, `time`, `brightness`, `mode`, and `schedule` fields. The existing `setAutoSpotlight(on, options)` also merges on T9000, changing only explicitly supplied options. Its P2P behavior remains unchanged.
+
+Recording quality reads retain the existing **active-mode** semantics. Writes change only `mode_0.quality`; `cur_mode`, `mode_1`, extra mode fields, and unknown config fields are preserved. Thus if `cur_mode` selects mode 1, the active quality read can remain unchanged after editing mode 0. Missing or malformed current capture configs refuse the write. Parameter 1286 is never used for this setting.
+
+Composite writes read the latest retained parameter at command construction. They do not perform a network read or provide compare-and-swap isolation from concurrent app writes. Callers should obtain a current report and serialize their settings edits. No optimistic state is fabricated from an ACK.
+
+## Doorbell quick responses
+
+- `doorbell.quickResponses({ timeoutMs? })` now works with the RTC media provider. It returns the existing `QuickResponse[]` (`voiceId`, `name`, optional `path`, and `custom`) from 1350/6237 → 1351/6237 `voice_list`.
+- `doorbell.playQuickResponse(voiceId, { engage? })` joins the existing media provider, waits up to 25 seconds for actual video delivery, then waits at least 2.5 seconds before direct-binary 1706. It retains the stream for another 1.5 seconds and detaches its own consumer. RTC always joins a consumer, including with `engage: false`; P2P retains its existing override.
+- Query replies require the current station session, notification link/envelope, device channel, and matching inner command. Nonzero segments must match; unsegmented notifications are temporally attributed within one serialized exchange. A timed-out owner is retired to prevent its late reply satisfying a subsequent query. Acknowledgement alone does not answer a query.
+
+## Transport gate and read-only members
+
+RTC now carries `set-param` (auto/direct-binary), `p2p-station-scalar`, `set-json`, `set-payload`, `set-json-raw`, and the new `raw-text` intent (`cmd`, `text`, `channel`). Raw text is rejected by P2P. Direct-binary bodies are 136 bytes; station-scalar bodies are 132 bytes. Attached scalar bodies use the reported device channel, while station commands use 255.
+
+The gate runs after capability routing, applies to described setters and generic write intents, and preserves getter evidence. It removes `camera.setPrivacy` (the unsupported privacy burst). It makes `light.isOn` read-only on families whose switch builder requires int-string: the indoor/outdoor 1080p/2K families, outdoor PT, Cam2/Cam2C/Pro, and Cam3/Cam3C. Their `light.set` setter is absent; undescribed `on`/`off` aliases still refuse through transport admission. T8425's 1700 light switch remains writable. Explicit `p2p-int-string` intents remain unsupported. Value-dependent setters are withheld if either emitted branch is uncarryable. Unprobeable builders retain their explicit runtime refusal; transport admission still runs before send.
+
+Known string parameters, including 1286, 1718, and 2731, cannot take binary scalar writes. The facade also checks the complete security parameter dictionary for string-valued slots. Dingdong ringtone retains 1350/1718 `{dingdong_ringtone}` with `mValue3: 0`. HomeBase alarm tone 1281 and prompt volume 1292 retain their existing 1350/0 routes. Motion sensitivity 1276 retains the device channel in its JSON body.
+
+Receipts and command diagnostics contain numeric headers and finite outcomes, without parameter payloads or identities. RTC connection logs omit station identifiers and candidate exception text. Location fields are preserved in config bodies and are never included in settings diagnostics.
+
+No probe HTTP entry points, experimental portal-spec types, or frame recorder were imported into this release branch. No bridge or integration files changed.
+
+## Implementation file map
+
+Shared files occur in more than one item because the gate, serializers, and composite reads meet at the same boundary.
+
+| Item                  | Source files (relative to `src/`)                                                                                                                                | Focused or updated specs (relative to `src/`)                                                                                                      |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Production routing | `core/contracts.ts`; `transport/rtc/{control-command,command-router,command-diagnostics,connection-deadline,session,peer}.ts`; `transport/p2p/command-router.ts` | `transport/rtc/__tests__/{control-command,command-router,connection-deadline}.spec.ts`; `transport/p2p/__tests__/settings-wire-regression.spec.ts` |
+| 2. Wire constraints   | `transport/rtc/control-command.ts`; `client/eufy-mega.ts`                                                                                                        | `transport/rtc/__tests__/control-command.spec.ts`; `client/__tests__/t9000-write-gate.spec.ts`                                                     |
+| 3. Capability gate    | `client/eufy-mega.ts`; `model/device.ts`; `model/capabilities/{members,index,types,rtsp}.ts`                                                                     | `client/__tests__/t9000-write-gate.spec.ts`; `model/capabilities/__tests__/rtsp.spec.ts`                                                           |
+| 4. Camera LED         | `model/capabilities/camera.ts`                                                                                                                                   | `model/capabilities/__tests__/t9000-settings.spec.ts`                                                                                              |
+| 5. Recording quality  | `model/capabilities/{camera,config-value,index}.ts`; `model/device.ts`                                                                                           | `model/capabilities/__tests__/{camera,t9000-settings}.spec.ts`; `model/__tests__/cached-evidence.spec.ts`                                          |
+| 6. Quick responses    | `model/capabilities/doorbell.ts`; `transport/rtc/command-router.ts`; `core/contracts.ts`                                                                         | `model/capabilities/__tests__/rtc-quick-response.spec.ts`; `client/__tests__/t9000-rtc-query.spec.ts`                                              |
+| 7. Floodlight extras  | `model/capabilities/{light,config-value,members}.ts`; `model/param-dictionary.ts`                                                                                | `client/__tests__/t9000-light-settings.spec.ts`; `model/capabilities/__tests__/{light,t9000-settings,property-id-integrity}.spec.ts`               |
+
+Package metadata: `package.json` and `package-lock.json` now identify experimental.16. This document is the added public-surface guide.
+
+## Local validation
+
+- `npm test -- t9000 control-command rtc-quick-response settings-wire-regression src/transport/rtc/__tests__/command-router.spec.ts src/model/capabilities/__tests__/rtsp.spec.ts`: 216 passed, 9 files.
+- `npm test`: 7,575 passed, 8 skipped, all 329 files passed. The test matrix starts from the published .15 tree and excludes the probe branch's feature tests.
+- `npm run typecheck`: passed, zero diagnostics.
+- `npm run build`: passed.
+- `npm run check:esm`: passed, 373 exports.
+- All five repository architecture/documentation guards passed. Changed files passed formatting and whitespace checks. Final formatting of two files was verified to leave emitted JavaScript unchanged; typecheck and build then passed again.

@@ -113,7 +113,7 @@ export interface CommandEvidence {
   target: number;
   scope: "station" | "attached";
   command: number | null;
-  envelope: 1350 | 1700;
+  envelope: number;
   startedAtMs: number;
   finishedAtMs: number | null;
   elapsedMs: number | null;
@@ -300,7 +300,7 @@ export class CommandEvidenceRecorder {
     timing[stage] = current;
   }
 
-  begin(target: string, scope: CommandEvidence["scope"], command: number, envelope: 1350 | 1700): CommandEvidence {
+  begin(target: string, scope: CommandEvidence["scope"], command: number, envelope: number): CommandEvidence {
     const ordinal = this.targets.get(target)?.target ?? ++this.nextTarget;
     const attempt = ++this.attempts;
     this.targets.delete(target);
@@ -517,22 +517,25 @@ export class CommandEvidenceRecorder {
 /** A strictly correlated command reply carrying the station's signed rejection code. */
 export class RtcCommandRejection extends Error {
   constructor(
-    station: string,
+    _station: string,
     command: number,
     readonly code: number,
   ) {
-    super(`rtc: ${station} rejected cmd ${command} (err ${code})`);
+    super(`rtc: rejected cmd ${command} (err ${code})`);
   }
 }
 
 /** Known transport errors mapped to fixed categories; exception text is never retained. */
 export function commandOutcome(error: unknown): CommandOutcome {
   if (error instanceof StationWorkError) return error.reason;
+  if (error instanceof RtcCommandRejection) return "rejected";
   const message = error instanceof Error ? error.message : "";
   if (message === "RTC command ACK timed out; outcome unknown") return "ack_timeout";
   if (message === "RTC command timed out before send") return "expired_before_send";
   if (message === "RTC command timed out after send; outcome unknown") return "expired_after_send";
   if (/^rtc: .+ rejected cmd \d+ \(err -?\d+\)$/.test(message)) return "rejected";
+  if (message.startsWith("RTC command channel not open")) return "not_sent";
+  if (message.startsWith("RTC session closed")) return "closed";
   if (/^rtc: .+ command channel not open, cmd \d+ not sent$/.test(message)) return "not_sent";
   if (/^rtc: .+ session closed (before command send|while waiting for cmd \d+ ACK)$/.test(message)) return "closed";
   if (/^rtc: .+ did not come up within \d+ms$/.test(message)) return "connect_timeout";

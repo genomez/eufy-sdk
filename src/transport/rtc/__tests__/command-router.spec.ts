@@ -153,8 +153,8 @@ describe("RtcCommandRouter", () => {
   it("refuses command kinds it cannot carry instead of misrouting them", async () => {
     const { router, sessions } = makeRouter();
     await expect(
-      router.dispatchCommand(SN, { kind: "set-param", param: 1, value: 1, form: "auto", channel: 0 } as never),
-    ).rejects.toThrow(/only set-payload/);
+      router.dispatchCommand(SN, { kind: "p2p-privacy-burst", enabled: true, channel: 0 } as never),
+    ).rejects.toThrow(/not routable/);
     expect(sessions).toHaveLength(0);
   });
 
@@ -630,7 +630,7 @@ describe("passive control operation evidence", () => {
       const body = Buffer.alloc(4);
       body.writeInt32LE(code);
       session.emit("commandData", Buffer.concat([buildPortalHeader(1700, 4, 2, request.segment, 1), body]), 1);
-      expect(await result).toBe(code === 0 ? "success" : `rtc: ${SN} rejected cmd 1400 (err -108)`);
+      expect(await result).toBe(code === 0 ? "success" : `rtc: rejected cmd 1400 (err -108)`);
       expect(router.getCommandDiagnostics().recent.at(-1)).toMatchObject({
         outcome,
         matchedAcks: 1,

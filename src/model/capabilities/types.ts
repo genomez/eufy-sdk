@@ -224,6 +224,10 @@ export interface DecodedState {
  * the manifest path and the command path.
  */
 export interface AvailabilityContext {
+  /** Kinds refused by the selected primary transport; absent for unrestricted P2P. */
+  refusedCommandKinds?: ReadonlySet<Command["kind"]>;
+  /** Selected transport admission after capability routing. */
+  acceptsCommand?: (command: Command) => boolean;
   /**
    * Resolved codec/family. Absent for a device outside the eufy device model entirely — the codecs are
    * the eufy transport families, so an ecosystem with its own backend has no truthful value here and
@@ -268,6 +272,8 @@ export interface AvailabilityContext {
 }
 
 export interface CommandContext extends AvailabilityContext {
+  /** Latest reported parameter value, read at command construction for composite writes. */
+  readParameter?: (param: number) => unknown;
   /** Device channel (0 for standalone, `device_channel` on a HomeBase). */
   channel: number;
   /** eufy DeviceType, when known. */

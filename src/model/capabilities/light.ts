@@ -1,4 +1,5 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-16. */
+import { configObject } from "./config-value.js";
 import { asBool, clamp } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
 import { isFloodLight, isStation9000, WALL_LIGHT_TYPES } from "../device-family.js";
@@ -72,7 +73,7 @@ export const LIGHT_CMD = {
  * Tunables for the "motion-activated light" (auto-spotlight): the spotlight lights up when the camera
  * detects motion. The device takes the WHOLE config on every write — there's no isolated on/off — so
  * these carry the scheduling knobs alongside the enable flag. Defaults mirror the app's; the current
- * values can't be read back, so any field left unset is written as its default rather than preserved.
+ * values on P2P retain the default-based write. T9000 preserves unspecified fields from its reported config.
  */
 export type AutoSpotlightOptions = {
   /** Spotlight brightness 1..100 when it triggers (default 50). */
@@ -99,11 +100,8 @@ export type LightActions = Surface<typeof LIGHT_MEMBERS> & {
    * Enable/disable the **motion-activated light** (auto-spotlight): the spotlight lights up when the
    * camera detects motion.
    *
-   * ⚠️ This is a COMPOSITE write, and it is WRITE-ONLY: the setting is not reported back in the device's
-   * params, so the current config cannot be read and merged. Calling it with just `on` re-sends the
-   * DEFAULT brightness/auto-off/mode ({@link AutoSpotlightOptions}), overwriting whatever the user set.
-   * To preserve their config, pass the current values in `opts`. That is why this is a method and not a
-   * member — the caller must own the composite.
+   * T9000 requires the full reported configuration and preserves every unspecified field.
+   * Other stations retain the default-based composite write; pass all desired options there.
    */
   setAutoSpotlight(on: boolean, opts?: AutoSpotlightOptions): Promise<void>;
 };
@@ -248,20 +246,152 @@ function switchFrame(on: boolean, ctx: CommandContext): Command {
   return cmd;
 }
 
+/** T9000 floodlights report the complete motion and schedule configurations. */
+function rtcFloodlight(ctx: import("./types.js").AvailabilityContext): boolean {
+  return isFloodLight(ctx) && isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
+}
+
+/** Replace only existing requested fields, preserving every other reported setting verbatim. */
+function lightConfigCommand(param: number, patch: Record<string, unknown>, ctx: CommandContext): Command {
+  const cfg = configObject(ctx.readParameter?.(param));
+  if (
+    Object.entries(patch).some(
+      ([key, value]) =>
+        ["enable", "brightness", "mode", "time"].includes(key) &&
+        (typeof value !== "number" ||
+          !Number.isInteger(value) ||
+          value < 0 ||
+          (key === "enable" && value > 1) ||
+          (key === "brightness" && (value < 1 || value > 100)) ||
+          (key === "time" && value < 1)),
+    )
+  )
+    throw new RangeError("Invalid light setting value");
+  if (
+    !cfg ||
+    Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)) ||
+    !Array.isArray(cfg.schedule) ||
+    (param === 1422 && ["enable", "brightness", "mode", "time"].some((key) => typeof cfg[key] !== "number"))
+  )
+    throw new Error("Light setting requires a valid reported full config with the requested fields");
+  return setPayload(param, { ...cfg, ...patch }, ctx, 0);
+}
+
+/** Read only a reported finite numeric field from a composite light configuration. */
+function lightConfigNumber(raw: unknown, key: string): number | undefined {
+  const value = configObject(raw)?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Read only the documented 0/1 light-config boolean. */
+function lightConfigBool(raw: unknown, key: string): boolean | undefined {
+  const value = lightConfigNumber(raw, key);
+  return value === 0 || value === 1 ? value === 1 : undefined;
+}
+
+/** Accept a schedule array without manufacturing entries or replacing the rest of its config. */
+function schedulePatch(value: boolean | number | string): unknown[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(String(value));
+  } catch {
+    throw new Error("Light schedule must be a JSON array");
+  }
+  if (!Array.isArray(parsed)) throw new Error("Light schedule must be a JSON array");
+  return parsed;
+}
+
 /**
  * Every `light` feature, declared once. The property schema, the typed getters, the derived setters,
  * the intent routes and the descriptions all come out of this table.
  *
- * Auto-spotlight (1422) is deliberately absent: it is a COMPOSITE write — brightness, auto-off, mode
- * and enable sent together — and WRITE-ONLY, so a plain toggle would re-send hardcoded defaults and
- * clobber whatever the user set. It stays the explicit `setAutoSpotlight(on, opts)` method, where the
- * composite is visible at the call site.
+ * T9000 motion-light and schedule fields are read-merge-write controls over complete reported configs.
+ * Other stations retain the explicit default-based `setAutoSpotlight` composite.
  *
  * Exported but NOT published: each entry states its wire id and the evidence it was confirmed on,
  * which the reference site does not carry.
  * @internal
  */
 export const LIGHT_MEMBERS = {
+  /** Motion-activated spotlight enablement, decoded from the full reported 1422 config. */
+  motionLightEnabled: {
+    param: LIGHT_CMD.MOTION_ACTIVATE_LIGHT,
+    type: "bool",
+    kind: "boolean",
+    decodedKind: "boolean",
+    requiresRead: true,
+    provenance: "verified",
+    available: rtcFloodlight,
+    decode: (raw) => lightConfigBool(raw, "enable"),
+    description: "Motion-activated spotlight enabled; preserves the full reported configuration.",
+    write: (v, ctx) => lightConfigCommand(1422, { enable: asBool(v) ? 1 : 0 }, ctx),
+  },
+  /** Motion-activated spotlight auto-off duration in seconds, preserving sibling fields. */
+  motionLightDuration: {
+    type: "number",
+    kind: "seconds",
+    readsFrom: "motionLightEnabled",
+    readMergeWrite: true,
+    requires: [1422],
+    step: 1,
+    decodedKind: "seconds",
+    provenance: "verified",
+    available: rtcFloodlight,
+    min: 1,
+    decode: (raw) => lightConfigNumber(raw, "time"),
+    description: "Motion-activated spotlight duration in seconds.",
+    write: (v, ctx) => lightConfigCommand(1422, { time: Number(v) }, ctx),
+  },
+  /** Motion-activated spotlight brightness, preserving scheduling and location fields. */
+  motionLightBrightness: {
+    type: "number",
+    kind: "percent",
+    readsFrom: "motionLightEnabled",
+    readMergeWrite: true,
+    requires: [1422],
+    step: 1,
+    decodedKind: "percent",
+    provenance: "verified",
+    available: rtcFloodlight,
+    min: 1,
+    max: 100,
+    decode: (raw) => lightConfigNumber(raw, "brightness"),
+    description: "Motion-activated spotlight brightness.",
+    write: (v, ctx) => lightConfigCommand(1422, { brightness: Number(v) }, ctx),
+  },
+  /** Reported motion-light scheduling mode; updates preserve the rest of the config. */
+  motionLightMode: {
+    type: "number",
+    kind: "scalar",
+    readsFrom: "motionLightEnabled",
+    readMergeWrite: true,
+    requires: [1422],
+    step: 1,
+    decodedKind: "scalar",
+    provenance: "verified",
+    available: rtcFloodlight,
+    min: 0,
+    decode: (raw) => lightConfigNumber(raw, "mode"),
+    description: "Motion-activated spotlight scheduling mode, as reported by the device.",
+    write: (v, ctx) => lightConfigCommand(1422, { mode: Number(v) }, ctx),
+  },
+  /** Reported schedule entries as JSON, preserving the complete outer 1421 configuration. */
+  lightSchedule: {
+    param: 1421,
+    type: "string",
+    kind: "text",
+    decodedKind: "text",
+    requiresRead: true,
+    provenance: "verified",
+    available: rtcFloodlight,
+    decode: (raw) => {
+      const schedule = configObject(raw)?.schedule;
+      return Array.isArray(schedule) ? JSON.stringify(schedule) : undefined;
+    },
+    description: "Light schedule entries as JSON; preserves all other reported scheduling fields.",
+    write: (v, ctx) => lightConfigCommand(1421, { schedule: schedulePatch(v) }, ctx),
+  },
+
   /**
    * Whether the lamp is lit RIGHT NOW — the momentary switch, not a setting. Measured on a T8170: 1400
    * goes to `1` when a client lights the spotlight and back to `0` when that client stops, so the value
@@ -416,7 +546,20 @@ export const LIGHT: CapabilityModule = {
       on: () => dispatchSwitch(true),
       off: () => dispatchSwitch(false),
       setAutoSpotlight: (on: boolean, opts?: AutoSpotlightOptions) =>
-        sink.dispatch(autoSpotlightCommand(asBool(on), ctx, opts)),
+        sink.dispatch(
+          rtcFloodlight(ctx)
+            ? lightConfigCommand(
+                1422,
+                {
+                  enable: asBool(on) ? 1 : 0,
+                  ...(opts?.brightness === undefined ? {} : { brightness: opts.brightness }),
+                  ...(opts?.time === undefined ? {} : { time: opts.time }),
+                  ...(opts?.mode === undefined ? {} : { mode: opts.mode }),
+                },
+                ctx,
+              )
+            : autoSpotlightCommand(asBool(on), ctx, opts),
+        ),
     };
   },
 };

@@ -15,7 +15,8 @@
  * `set-payload` intents use the `1350` envelope with `{account_id, cmd, mValue3, payload}`.
  * `set-json` intents use the `1700` envelope with `{account_id, cmd, commandType, data}`.
  * Station commands use channel `255`; attached-device commands preserve their device channel while
- * sharing the parent station's connection and member identity. Other command kinds are refused.
+ * sharing the parent station's connection and member identity. Direct binary scalars, channel-less
+ * station scalars, bare JSON and exact UTF-8 text use their own outer command ids.
  *
  * One session per station, reused across commands and closed after {@link RtcCommandRouterDeps.idleCloseMs}
  * of inactivity. Sends on a session are serialised. An ACK must arrive on the command link with the
@@ -86,7 +87,8 @@ import { rtcSnapshot } from "./snapshot.js";
 import type { FfmpegLevel } from "../ffmpeg.js";
 import type { MediaProvider, LiveStreamConsumer } from "../../core/contracts.js";
 
-import { PORTAL_CMD_SET_PAYLOAD, PORTAL_STATION_CHANNEL } from "./commands.js";
+import { buildRtcControlPacket, rtcCommandIds, rtcCommandRoutable } from "./control-command.js";
+import { PORTAL_STATION_CHANNEL } from "./commands.js";
 import { collectStorageCandidate } from "./storage-candidate.js";
 import {
   collectThumbnail,
@@ -166,6 +168,8 @@ export interface RtcIdentity {
 }
 
 export interface RtcCommandRouterDeps {
+  /** Schema admission injected by the facade; string-valued slots cannot accept binary scalar bodies. */
+  scalarParamAllowed?: (param: number) => boolean;
   recordings?: RecordingPolicy;
   /** Cache-only lifecycle, correction and topology checks, repeated before send and commit. */
   recordingsAllowed?: (scope: RecordingReadScope) => boolean;
@@ -947,7 +951,7 @@ export class RtcCommandRouter {
     if (receipt.rejectionCode !== undefined)
       throw new RtcCommandRejection(
         this.deps.findDevice(sn)?.stationSn || sn,
-        cmd.kind === "set-json" ? cmd.param : cmd.kind === "set-payload" ? cmd.cmd : 0,
+        rtcCommandIds(cmd).innerCmd,
         receipt.rejectionCode,
       );
     throw new Error(receipt.status);
@@ -1025,8 +1029,7 @@ export class RtcCommandRouter {
       );
     const member = ((station.raw ?? {}) as { member?: { admin_user_id?: unknown } }).member;
     const adminUserId = (typeof member?.admin_user_id === "string" && member.admin_user_id) || identity.userId;
-    const outerCmd = cmd.kind === "set-json" ? PORTAL_CMD_CONTROL_PAYLOAD : PORTAL_CMD_SET_PAYLOAD;
-    const innerCmd = cmd.kind === "set-json" ? cmd.param : cmd.cmd;
+    const { outerCmd, innerCmd } = rtcCommandIds(cmd);
     const evidenceEpoch = this.epoch;
     const evidence = this.commandEvidence.begin(sn, stationSn === sn ? "station" : "attached", innerCmd, outerCmd);
     Object.assign(evidence, {
@@ -1241,11 +1244,10 @@ export class RtcCommandRouter {
       throw new RangeError("RTC command deadline must be a non-negative integer timestamp");
     const timeoutMs = Math.min(budget, deadlineAtMs - Date.now());
     if (timeoutMs <= 0) throw new Error("RTC command timed out before send");
-    if (cmd.kind !== "set-payload" && cmd.kind !== "set-json") {
-      throw new Error(
-        `rtc: ${cmd.kind} is not routable over the T9000 control channel yet (only set-payload or set-json)`,
-      );
-    }
+    if (!rtcCommandRoutable(cmd)) throw new Error("RTC command kind or scalar shape is not routable");
+    const scalar = cmd.kind === "set-param" ? cmd.param : cmd.kind === "p2p-station-scalar" ? cmd.cmd : undefined;
+    if (scalar !== undefined && this.deps.scalarParamAllowed?.(scalar) === false)
+      throw new Error("RTC string parameter cannot accept a binary scalar");
     const dev = this.deps.findDevice(sn);
     const stationSn = dev?.stationSn || sn;
     const station = this.deps.findDevice(stationSn);
@@ -1259,14 +1261,41 @@ export class RtcCommandRouter {
       (stationSn !== sn && channel === PORTAL_STATION_CHANNEL)
     )
       throw new RangeError("RTC command requires a valid device channel");
+    if (
+      stationSn !== sn &&
+      cmd.kind !== "set-payload" &&
+      cmd.kind !== "set-json" &&
+      (dev.raw as { device_channel?: number } | undefined)?.device_channel !== channel
+    )
+      throw new RangeError("RTC command channel must match the reported device channel");
     const passiveReadback = commandObservation(cmd)?.passiveReadback === true;
     const identity = this.deps.identity();
-    if (!identity) throw new Error(`rtc: not logged in, cannot drive ${sn}`);
+    if (!identity) throw new Error("RTC command cannot run: not logged in");
     const member = ((station.raw ?? {}) as { member?: { admin_user_id?: unknown } }).member;
     const adminUserId = (typeof member?.admin_user_id === "string" && member.admin_user_id) || identity.userId;
+    const assertOwner = () => {
+      const currentIdentity = this.deps.identity();
+      const currentDevice = this.deps.findDevice(sn);
+      const currentStation = this.deps.findDevice(stationSn);
+      const currentMember = (currentStation?.raw as { member?: { admin_user_id?: string } } | undefined)?.member;
+      if (
+        !currentIdentity ||
+        currentIdentity.userId !== identity.userId ||
+        currentIdentity.authToken !== identity.authToken ||
+        !currentDevice ||
+        (currentDevice.stationSn || sn) !== stationSn ||
+        !currentStation ||
+        !RtcCommandRouter.claimsDevice(currentStation) ||
+        (currentMember?.admin_user_id || currentIdentity.userId) !== adminUserId ||
+        (stationSn !== sn &&
+          cmd.kind !== "set-payload" &&
+          cmd.kind !== "set-json" &&
+          (currentDevice.raw as { device_channel?: number } | undefined)?.device_channel !== channel)
+      )
+        throw new Error("RTC command owner changed before send");
+    };
     const evidenceEpoch = this.epoch;
-    const outerCmd = cmd.kind === "set-json" ? PORTAL_CMD_CONTROL_PAYLOAD : PORTAL_CMD_SET_PAYLOAD;
-    const innerCmd = cmd.kind === "set-json" ? cmd.param : cmd.cmd;
+    const { outerCmd, innerCmd } = rtcCommandIds(cmd);
     const evidence = this.commandEvidence.begin(sn, stationSn === sn ? "station" : "attached", innerCmd, outerCmd);
     evidence.expectedChannel = channel;
     const observer = this.observeCommand(sn);
@@ -1306,18 +1335,9 @@ export class RtcCommandRouter {
       evidence.sessionGeneration = st.generation;
       evidence.phase = "queue";
       evidence.sessionAgeMs = Math.max(0, Date.now() - (st.connectedAtMs ?? Date.now()));
-      const payload =
-        cmd.kind === "set-json"
-          ? { account_id: adminUserId, cmd: cmd.param, commandType: cmd.param, data: cmd.data }
-          : { account_id: adminUserId, cmd: cmd.cmd, mValue3: cmd.mValue3 ?? 0, payload: cmd.payload };
       const segment = st.seg.next();
       evidence.expectedSegment = segment;
-      const packet = buildPortalPacket({
-        commandId: outerCmd,
-        channel,
-        segment,
-        payload,
-      });
+      const packet = buildRtcControlPacket(cmd, adminUserId, channel, segment);
       const current = st;
       this.commandEvidence.markTiming(evidence, "queuedAtMicros");
       run = owner.enqueue({
@@ -1330,6 +1350,7 @@ export class RtcCommandRouter {
         signal: deadline.signal,
         run: async () => {
           deadline.signal.throwIfAborted();
+          assertOwner();
           if (options.intent?.isCurrent?.() === false) throw new StationWorkError("superseded_before_send");
           if (Date.now() >= deadlineAtMs) throw new Error("RTC command timed out before send");
           return this.sendAwaitAck(
@@ -3075,7 +3096,7 @@ export class RtcCommandRouter {
   ): Promise<void> {
     signal.throwIfAborted();
     if (this.sessions.get(sn) !== st || !st.session.isConnected)
-      return Promise.reject(new Error(`rtc: ${sn} session closed before command send`));
+      return Promise.reject(new Error("RTC session closed before command send"));
     evidence.phase = "exchange";
     this.commandEvidence.markTiming(evidence, "exchangeStartedAtMicros");
     const timeoutMs = this.deps.ackTimeoutMs ?? 8_000;
@@ -3186,7 +3207,7 @@ export class RtcCommandRouter {
           cleanup();
           if (error) reject(error);
           else {
-            this.deps.logger?.debug?.(`[rtc] ${sn} cmd ${innerCmd} acked`);
+            this.deps.logger?.debug?.(`[rtc] cmd ${innerCmd} acked`);
             resolve();
           }
         };
@@ -3194,7 +3215,7 @@ export class RtcCommandRouter {
       };
       const onClose = () => {
         cleanup();
-        reject(new Error(`rtc: ${sn} session closed while waiting for cmd ${innerCmd} ACK`));
+        reject(new Error(`RTC session closed while waiting for cmd ${innerCmd} ACK`));
       };
       const onAbort = () => {
         if (finishAck) finishAck();
@@ -3262,7 +3283,7 @@ export class RtcCommandRouter {
         evidence.channelAccepted = accepted;
         if (!accepted) {
           cleanup();
-          reject(new Error(`rtc: ${sn} command channel not open, cmd ${innerCmd} not sent`));
+          reject(new Error(`RTC command channel not open, cmd ${innerCmd} not sent`));
         }
       } catch (error) {
         cleanup();
@@ -3796,7 +3817,10 @@ export class RtcCommandRouter {
       const onConnected = () => finish();
       const onError = (error: Error) => finish(error);
       const onClose = (error?: Error) =>
-        finish(error ?? new Error(`rtc: ${sn} session closed before the command channel opened`), "closed_before_open");
+        finish(
+          error ?? new Error("rtc: control session closed before the command channel opened"),
+          "closed_before_open",
+        );
       const timer = setTimeout(() => {
         record.stages?.establishment?.deadline("connection");
         finish(connectionDeadline(sn, connectTimeoutMs), "connect_timeout");
@@ -3842,7 +3866,7 @@ export class RtcCommandRouter {
   }> {
     const dev = this.deps.findDevice(stationSn);
     const identity = this.deps.identity();
-    if (!identity) throw new Error(`rtc: not logged in, cannot open ${stationSn}`);
+    if (!identity) throw new Error("RTC session requires login");
     const member = ((dev?.raw ?? {}) as { member?: { admin_user_id?: unknown } }).member;
     const accountId = (typeof member?.admin_user_id === "string" && member.admin_user_id) || identity.userId;
     const st = await this.stationSession(stationSn, accountId, identity, opts.signal);
@@ -3868,10 +3892,10 @@ export class RtcCommandRouter {
   private async attachLive(sn: string, signal?: AbortSignal): Promise<RtcLiveConsumer> {
     signal?.throwIfAborted();
     const dev = this.deps.findDevice(sn);
-    if (!dev?.stationSn) throw new Error(`rtc live: ${sn} is not attached to a station`);
+    if (!dev?.stationSn) throw new Error("RTC live target is not attached to a station");
     const raw = (dev.raw ?? {}) as { device_channel?: unknown };
     const channel = typeof raw.device_channel === "number" ? raw.device_channel : Number(raw.device_channel);
-    if (!Number.isInteger(channel)) throw new Error(`rtc live: ${sn} has no device_channel`);
+    if (!Number.isInteger(channel)) throw new Error("RTC live target has no device channel");
     const stationSn = dev.stationSn;
     this.preemptRecordingReads(stationSn);
     this.eventTableProbes.get(stationSn)?.abort();
@@ -3949,9 +3973,147 @@ export class RtcCommandRouter {
     }
   }
 
+  /** Serialized SET_PAYLOAD query; notification replies are scoped to the current station owner and device channel. */
+  async payloadQuery(sn: string, subCmd: number, opts: { timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+    const timeoutMs = opts.timeoutMs ?? 15_000;
+    if (
+      !Number.isInteger(subCmd) ||
+      subCmd < 0 ||
+      subCmd > 65535 ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > 60_000
+    )
+      throw new RangeError("Invalid RTC payload query options");
+    const dev = this.deps.findDevice(sn);
+    const stationSn = dev?.stationSn || sn;
+    const station = this.deps.findDevice(stationSn);
+    const identity = this.deps.identity();
+    const channel = stationSn === sn ? 255 : (dev?.raw as { device_channel?: number } | undefined)?.device_channel;
+    if (
+      !dev ||
+      !station ||
+      !RtcCommandRouter.claimsDevice(station) ||
+      !identity ||
+      channel === undefined ||
+      !Number.isInteger(channel) ||
+      channel < 0 ||
+      channel > 255 ||
+      (stationSn !== sn && channel === 255)
+    )
+      throw new Error("RTC payload query requires a known device channel and authenticated station");
+    this.preemptRecordingReads(stationSn);
+    this.eventTableProbes.get(stationSn)?.abort();
+    this.playbackProbes.get(stationSn)?.controller.abort();
+    const member = (station.raw as { member?: { admin_user_id?: string } } | undefined)?.member;
+    const accountId = member?.admin_user_id || identity.userId;
+    const ownsIdentity = () => {
+      const current = this.deps.identity();
+      const currentDevice = this.deps.findDevice(sn);
+      const currentStation = this.deps.findDevice(stationSn);
+      const currentMember = (currentStation?.raw as { member?: { admin_user_id?: string } } | undefined)?.member;
+      return (
+        current?.userId === identity.userId &&
+        current?.authToken === identity.authToken &&
+        !!currentDevice &&
+        (currentDevice.stationSn || sn) === stationSn &&
+        !!currentStation &&
+        RtcCommandRouter.claimsDevice(currentStation) &&
+        (currentMember?.admin_user_id || current?.userId) === accountId &&
+        (stationSn === sn || (currentDevice.raw as { device_channel?: number } | undefined)?.device_channel === channel)
+      );
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("RTC payload query timed out")), timeoutMs);
+    let st: StationSession | undefined;
+    try {
+      st = await this.stationSession(stationSn, accountId, identity, controller.signal);
+      st.pendingExchanges++;
+      const current = st;
+      return await this.workOwner(stationSn).enqueue({
+        target: sn,
+        kind: "read",
+        signal: controller.signal,
+        sendByMs: performance.now() + timeoutMs,
+        run: async () => {
+          controller.signal.throwIfAborted();
+          if (
+            this.sessions.get(stationSn) !== current ||
+            !current.session.isConnected ||
+            !ownsIdentity() ||
+            (this.deps.findDevice(sn)?.stationSn || sn) !== stationSn
+          )
+            throw new Error("RTC payload query owner changed");
+          const segment = current.seg.next();
+          return new Promise<Record<string, unknown>>((resolve, reject) => {
+            const cleanup = () => {
+              current.session.off("commandData", onData);
+              current.session.off("close", onClose);
+              controller.signal.removeEventListener("abort", onAbort);
+            };
+            const fail = (error: Error) => {
+              cleanup();
+              reject(error);
+            };
+            const onClose = () => fail(new Error("RTC payload query session closed"));
+            const onAbort = () => fail(new Error("RTC payload query timed out"));
+            const onData = (packet: Buffer, link: number) => {
+              const frame = parsePortalPacket(packet, link);
+              if (!frame || this.sessions.get(stationSn) !== current || !ownsIdentity() || frame.channel !== channel)
+                return;
+              if (
+                link === PortalLinkType.COMMAND &&
+                frame.commandId === 1350 &&
+                frame.isResponse === 1 &&
+                frame.segment === segment &&
+                frame.errCode !== 0
+              )
+                return fail(new Error("RTC payload query rejected"));
+              if (
+                link !== PortalLinkType.NOTIFY ||
+                frame.commandId !== PORTAL_CMD_NOTIFY_PAYLOAD ||
+                frame.isResponse !== 0 ||
+                frame.cmd !== subCmd ||
+                (frame.segment !== segment && frame.segment !== 0)
+              )
+                return;
+              const data = frame.data as { payload?: unknown; code?: number } | undefined;
+              if (typeof data?.code === "number" && data.code !== 0)
+                return fail(new Error("RTC payload query rejected"));
+              if (!data?.payload || typeof data.payload !== "object" || Array.isArray(data.payload)) return;
+              cleanup();
+              resolve(data.payload as Record<string, unknown>);
+            };
+            current.session.on("commandData", onData);
+            current.session.on("close", onClose);
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            try {
+              const packet = buildRtcControlPacket(
+                { kind: "set-payload", cmd: subCmd, payload: {}, mValue3: 0, channel },
+                accountId,
+                channel,
+                segment,
+              );
+              if (!current.session.sendCommand(packet)) fail(new Error("RTC payload query was not sent"));
+            } catch {
+              fail(new Error("RTC payload query send failed"));
+            }
+          });
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+      if (st) {
+        st.pendingExchanges--;
+        if (controller.signal.aborted) this.drop(stationSn, st);
+        this.release(stationSn, st);
+      }
+    }
+  }
+
   /**
    * A {@link MediaProvider} for a camera on a T9000: live video over the station's control channel
-   * (HEVC Annex B). Recording, talkback and P2P queries have no wire here yet and are refused.
+   * (HEVC Annex B). SET_PAYLOAD queries share the command scheduler. Recording and talkback are refused.
    */
   mediaProviderFor(sn: string): MediaProvider {
     const unsupported = (what: string) =>
@@ -4009,9 +4171,7 @@ export class RtcCommandRouter {
       talkback: async () => {
         throw unsupported("talkback");
       },
-      p2pQuery: async () => {
-        throw unsupported("p2pQuery");
-      },
+      p2pQuery: (subCmd, opts) => this.payloadQuery(sn, subCmd, opts),
     } as MediaProvider;
   }
 

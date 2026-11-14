@@ -13,22 +13,16 @@ const ctx = {
 } as CommandContext;
 
 describe("rtsp capability module", () => {
-  it.each([{ stationDeviceType: 27 }, { stationModel: "T9000" }, { stationDeviceType: 18, stationModel: "T9000" }])(
-    "hides scalar publish controls behind S1 topology %j",
-    (station) => {
-      const attached = { ...ctx, ...station, homeBaseAttached: true };
-      const { acts, sent } = bind<RtspActions>("rtsp", attached);
-      expect(acts.publish).toBeUndefined();
-      expect(acts.withdraw).toBeUndefined();
-      expect(acts.setPublished).toBeUndefined();
-      expect(acts.published).toBeUndefined();
-      expect(mergeProperties(["rtsp"], attached).map((p) => p.name)).toEqual(["rtspUrl", "recordingMode"]);
-      expect(buildCommand("rtspStream", true, attached)).toBeUndefined();
-      expect(acts.setRecordingMode).toBeTypeOf("function");
-      expect(acts.requireAuth).toBeTypeOf("function");
-      expect(sent).toEqual([]);
-    },
-  );
+  it("gates publish writes on transport reach while preserving reads", () => {
+    const attached = { ...ctx, stationModel: "T9000", refusedCommandKinds: new Set(["set-param"] as const) };
+    const { acts } = bind<RtspActions>("rtsp", attached);
+    expect(acts.publish).toBeUndefined();
+    expect(acts.withdraw).toBeUndefined();
+    expect(acts.setPublished).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(acts, "published")?.get).toBeTypeOf("function");
+    expect(mergeProperties(["rtsp"], attached).find((p) => p.name === "rtspStream")?.writable).toBe(false);
+    expect(buildCommand("rtspStream", true, attached)).toBeUndefined();
+  });
 
   it.each([{ stationDeviceType: 18, stationModel: "T8030" }, {}])(
     "preserves publish controls on other or unknown covering stations %j",

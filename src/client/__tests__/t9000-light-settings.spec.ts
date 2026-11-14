@@ -20,7 +20,12 @@ const context: CommandContext = {
 
 function fixture() {
   const station = { sn: "fixture-station", stationSn: "fixture-station", model: "T9000" } as EufyDevice;
-  const camera = { sn: "fixture-camera", stationSn: station.sn, model: "T8425" } as EufyDevice;
+  const camera = {
+    sn: "fixture-camera",
+    stationSn: station.sn,
+    model: "T8425",
+    raw: { device_channel: 2 },
+  } as EufyDevice;
   const packets: Buffer[] = [];
   const createSession = vi.fn(() => {
     const session = Object.assign(new EventEmitter(), {
@@ -69,16 +74,17 @@ describe("T9000 attached light command families", () => {
     ["brightness", 50, 1401, 50],
     ["spotlightEnabled", true, 1403, 1],
     ["colorTemp", 50, 1410, 50],
-  ] as const)("%s is a mapped scalar rejected before session acquisition", async (name, value, param, scalar) => {
+  ] as const)("%s is carried as the mapped direct-binary scalar", async (name, value, param, scalar) => {
     const f = fixture();
     try {
       const command = buildCommand(name, value, context)!;
       expect(command).toEqual({ kind: "set-param", param, value: scalar, form: "direct-binary", channel: 2 });
-      await expect(f.router.dispatchCommand(f.camera.sn, command)).rejects.toThrow(
-        "rtc: set-param is not routable over the T9000 control channel yet (only set-payload or set-json)",
-      );
-      expect(f.createSession).not.toHaveBeenCalled();
-      expect(f.packets).toEqual([]);
+      await f.router.dispatchCommand(f.camera.sn, command);
+      expect(f.createSession).toHaveBeenCalledOnce();
+      const packet = f.packets[0]!;
+      expect(parsePortalHeader(packet)).toMatchObject({ commandId: param, channel: 2, paramLength: 136 });
+      expect(packet.readUInt32LE(16)).toBe(2);
+      expect(packet.readUInt32LE(20)).toBe(scalar);
     } finally {
       f.router.close();
     }

@@ -276,8 +276,7 @@ export interface ValueMember {
    * a different figure. A borrowing member that cannot come from that wire has to screen for it, either
    * with its own {@link available} gate or in its `decode`; `lifetimeCleanCount` does both.
    *
-   * Read-only either way. Setting a field inside a shared payload means re-encoding the whole message,
-   * which needs an encoder and a captured write this SDK does not have; the owner keeps that wire.
+   * Writes require an explicitly verified read-merge-write contract preserving the owner payload.
    * Guarded by `property-id-integrity.spec.ts`.
    *
    * **Naming an owner in ANOTHER capability.** A string names a sibling in this table, which covers
@@ -291,6 +290,8 @@ export interface ValueMember {
    * line's real owner so a rename cannot leave it pointing at nothing.
    */
   readsFrom?: string | { property: string; param: number };
+  /** A captured composite write preserves every other field from the reported owner payload. */
+  readMergeWrite?: true;
   /** What the decoded value means, when it differs from the stored property's own {@link kind}. */
   decodedKind?: ValueKind;
   /**
@@ -651,7 +652,10 @@ export function propertiesOf(members: Members, ctx?: AvailabilityContext): Prope
         raw: m.decode ? true : undefined,
         unexposed: m.unexposed,
         readAliases: aliases?.slice(promoted ? 1 : 0).map(({ paramType, invert }) => ({ paramType, invert })),
-        writable: m.write !== undefined || m.writtenElsewhere === true,
+        writable:
+          (m.write !== undefined &&
+            (!ctx || writeRoutable(m, { channel: 0, codec: "camera", paramIds: new Set(), ...ctx }))) ||
+          m.writtenElsewhere === true,
         ...(ctx && m.boundedStateWrites?.(ctx) ? { boundedStateWrites: true as const } : {}),
         description: m.description,
       },
@@ -916,6 +920,43 @@ export function installs(
   return reports(m.requires, ctx) && (!m.requiresRead || reads(m, ctx)) && (!m.available || m.available(ctx));
 }
 
+/** Whether the selected primary transport carries this kind. */
+export function kindRoutable(kind: Command["kind"], ctx: AvailabilityContext): boolean {
+  return !ctx.refusedCommandKinds?.has(kind);
+}
+
+/** Admission of the fully routed command, including payload-specific scalar restrictions. */
+export function commandRoutable(cmd: Command, ctx: AvailabilityContext): boolean {
+  return kindRoutable(cmd.kind, ctx) && (ctx.acceptsCommand?.(cmd) ?? true);
+}
+
+/** Probe pure intent builders; unprobeable composite writes retain their runtime refusal path. */
+export function writeRoutable(m: ValueMember, ctx: CommandContext): boolean {
+  if (!ctx.refusedCommandKinds && !ctx.acceptsCommand) return true;
+  const domain = writeDomain(m);
+  const values =
+    m.type === "bool" || m.decodedKind === "boolean" ? [false, true] : domain?.length ? domain : [m.min ?? 0];
+  for (const value of values) {
+    try {
+      const cmd = m.write?.(value, ctx);
+      if (cmd && !commandRoutable(cmd, ctx)) return false;
+    } catch {
+      continue;
+    }
+  }
+  return true;
+}
+
+/** Gate a pure action builder only when the selected transport states a restriction. */
+function actionRoutable(m: ActionMember, ctx: CommandContext): boolean {
+  if (!ctx.refusedCommandKinds && !ctx.acceptsCommand) return true;
+  try {
+    return commandRoutable(m.action(ctx), ctx);
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Bind the table: evidence-gated getters, derived setters, momentary actions.
  *
@@ -955,7 +996,8 @@ export function bindMembers<M extends Members>(members: M, deps: MemberDeps): Su
       continue;
     }
     if ("action" in m) {
-      if (installs(m, ctx)) out[name] = describe(m.description, () => sink.dispatch(m.action(ctx)), {});
+      if (installs(m, ctx) && actionRoutable(m, ctx))
+        out[name] = describe(m.description, () => sink.dispatch(m.action(ctx)), {});
       continue;
     }
     // A `readsFrom` member reads a FIELD of another member's payload — a sibling's, or one owned by
@@ -975,7 +1017,7 @@ export function bindMembers<M extends Members>(members: M, deps: MemberDeps): Su
       const get = () => readMemberValue(name, m, members, read, ctx, rawDp);
       Object.defineProperty(out, name, { get, enumerable: true, configurable: true });
     }
-    if (!m.write || m.unverified || !installs(m, ctx)) continue;
+    if (!m.write || m.unverified || !installs(m, ctx) || !writeRoutable(m, ctx)) continue;
     if (m.writeOnly) unobservable.push(name);
     else if (m.readReflectsWrite && !m.readReflectsWrite(ctx)) unreflected.push(name);
     const setter = m.writeAs ?? `set${name[0].toUpperCase()}${name.slice(1)}`;

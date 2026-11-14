@@ -1,0 +1,88 @@
+import { buildDirectBinaryBody } from "../p2p/write-commands.js";
+import type { Command } from "../../core/contracts.js";
+import { buildPortalHeader } from "./portal-packet.js";
+
+/** Command intents carried by the RTC portal control channel. */
+export const RTC_CONTROL_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set([
+  "set-param",
+  "p2p-station-scalar",
+  "set-json",
+  "set-payload",
+  "set-json-raw",
+  "raw-text",
+]);
+
+/** String-valued parameters must never be encoded as binary scalars. */
+const STRING_PARAMS = new Set([1286, 1718, 2731]);
+
+/** Ordinary control intents whose wire formats the RTC serializer owns. */
+type RtcControlCommand = Extract<
+  Command,
+  { kind: "set-param" | "p2p-station-scalar" | "set-json" | "set-payload" | "set-json-raw" | "raw-text" }
+>;
+
+/** Check the routed intent, including scalar shape, before acquiring a session. */
+export function rtcCommandRoutable(cmd: Command): cmd is RtcControlCommand {
+  if (!RTC_CONTROL_COMMAND_KINDS.has(cmd.kind)) return false;
+  const id = "param" in cmd ? cmd.param : "cmd" in cmd ? cmd.cmd : undefined;
+  if (id === undefined || !Number.isInteger(id) || id < 0 || id > 65535) return false;
+  if (cmd.kind === "set-param" && cmd.form === "int-string") return false;
+  if (cmd.kind === "set-json-raw" && Object.hasOwn(cmd.data, "account_id")) return false;
+  if (cmd.kind === "raw-text" && typeof cmd.text !== "string") return false;
+  if (cmd.kind === "set-param" || cmd.kind === "p2p-station-scalar") {
+    const param = cmd.kind === "set-param" ? cmd.param : cmd.cmd;
+    return !STRING_PARAMS.has(param) && Number.isInteger(cmd.value) && cmd.value >= 0 && cmd.value <= 0xffffffff;
+  }
+  return true;
+}
+
+/** The ordinary intent's outer and semantic command ids. */
+export function rtcCommandIds(cmd: Command): { outerCmd: number; innerCmd: number } {
+  if (!rtcCommandRoutable(cmd)) throw new Error("RTC command kind or scalar shape is not routable");
+  switch (cmd.kind) {
+    case "set-json":
+      return { outerCmd: 1700, innerCmd: cmd.param };
+    case "set-payload":
+      return { outerCmd: 1350, innerCmd: cmd.cmd };
+    case "set-param":
+      return { outerCmd: cmd.param, innerCmd: cmd.param };
+    case "p2p-station-scalar":
+    case "set-json-raw":
+    case "raw-text":
+      return { outerCmd: cmd.cmd, innerCmd: cmd.cmd };
+    default:
+      throw new Error("RTC command kind is not routable");
+  }
+}
+
+/** Exact portal bytes; authenticated identity is injected only into the formats that require it. */
+export function buildRtcControlPacket(cmd: Command, accountId: string, channel: number, segment: number): Buffer {
+  const { outerCmd } = rtcCommandIds(cmd);
+  let body: Buffer;
+  switch (cmd.kind) {
+    case "set-param":
+    case "p2p-station-scalar": {
+      body = buildDirectBinaryBody(cmd.value, accountId, cmd.kind === "set-param" ? channel : undefined);
+      break;
+    }
+    case "raw-text":
+      body = Buffer.from(cmd.text, "utf8");
+      break;
+    case "set-json-raw":
+      body = Buffer.from(JSON.stringify({ account_id: accountId, ...cmd.data }));
+      break;
+    case "set-json":
+      body = Buffer.from(
+        JSON.stringify({ account_id: accountId, cmd: cmd.param, commandType: cmd.param, data: cmd.data }),
+      );
+      break;
+    case "set-payload":
+      body = Buffer.from(
+        JSON.stringify({ account_id: accountId, cmd: cmd.cmd, mValue3: cmd.mValue3 ?? 0, payload: cmd.payload }),
+      );
+      break;
+    default:
+      throw new Error("RTC command kind is not routable");
+  }
+  return Buffer.concat([buildPortalHeader(outerCmd, body.length, channel, segment), body]);
+}

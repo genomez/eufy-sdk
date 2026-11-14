@@ -662,6 +662,7 @@ export const SECURITY_PARAMS: Record<number, ParamDef> = {
     type: "string",
     provenance: "guessed",
   },
+  1421: { name: "lightScheduleConfig", type: "string", provenance: "verified", encoding: "json" },
   1422: {
     name: "motionActivateLight",
     type: "string",

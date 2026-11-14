@@ -1,6 +1,7 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-16. */
 import { asBool, coerceEnumValue } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
+import { configObject } from "./config-value.js";
 import { isIndoorCamera, isIndoorCamMini, isIndoorPanTiltS350, isStation9000 } from "../device-family.js";
 import { setScalar, setPayload, setJson, hasCapability } from "./access.js";
 import { cameraPowerTier } from "./battery.js";
@@ -236,6 +237,9 @@ export const RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
   3: "Max",
 };
 
+/** T9000 recording-resolution labels; tier 1 is offered but has not been verified live. */
+export const T9000_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = { 1: "720P", 2: "1080P", 3: "3K" };
+
 /**
  * Live-view quality names — the recording tiers plus `Auto`, which 2730 offers and 2731 does not: the
  * camera picks a tier from the link instead of being pinned to one.
@@ -426,7 +430,12 @@ function privacyCommand(enabled: boolean, channel: number): Command {
  */
 function statusLedCommand(on: boolean, ctx: CommandContext): Command {
   if (hasCapability(ctx, "doorbell")) return setPayload(CAMERA_CMD.DOORBELL_LED, { light_enable: on ? 1 : 0 }, ctx);
-  return setScalar(CAMERA_CMD.DEV_LED_SWITCH, on ? 1 : 0, ctx, "int-string");
+  return setScalar(
+    CAMERA_CMD.DEV_LED_SWITCH,
+    on ? 1 : 0,
+    ctx,
+    isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ? "direct-binary" : "int-string",
+  );
 }
 
 /**
@@ -741,24 +750,60 @@ export const CAMERA_MEMBERS = {
     param: CAMERA_CMD.RECORDING_QUALITY_SET,
     type: "string",
     provenance: "verified",
-    decode: (raw) => decodeRecordingQualityTier(raw),
+    decode: (raw, _codec, ctx) =>
+      decodeRecordingQualityTier(
+        typeof raw === "string" && isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel })
+          ? (configObject(raw) ?? raw)
+          : raw,
+      ),
     decodedKind: "enum",
     decodedValues: Object.keys(RECORDING_QUALITY_TIERS).map(Number),
     // Label the decoded tiers so a host can render this as a labelled choice (a dropdown) rather than
     // a bare number — same shape as `suction` and the sibling `streamingQuality`. `decode` still owns
     // the value (a tier); these are only the tier→label map, keyed to match `decodedValues`.
     enumValues: RECORDING_QUALITY_TIERS,
+    enumValuesFor: (ctx) =>
+      isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel })
+        ? T9000_RECORDING_QUALITY_TIERS
+        : undefined,
     description:
-      "RECORDING quality as a tier (2731) — distinct from streamingQuality, which is the live view. " +
-      "The device reports the whole config — " +
-      "`{cur_mode, mode_<n>:{quality}}`, read live off a T8170 — and the ACTIVE mode's tier is lifted out " +
-      "of it on read. ✅ write wire verified live (T8425): 1350 SET_PAYLOAD " +
-      "{channel:0, mode:0, primary_view:0, quality:N}. Tier→label in RECORDING_QUALITY_TIERS / resolveRecordingQuality " +
-      "(verified on T8425; add a per-model map if a model's tiers ever diverge).",
+      "Recording quality tier (2731). T9000 uses exact base64 text of the reported capture config, " +
+      "changing only mode_0.quality and preserving cur_mode, mode_1 and all other fields. " +
+      "T9000 labels are 1 = 720P (not live-tested), 2 = 1080P, 3 = 3K. " +
+      "Other stations retain the 1350 SET_PAYLOAD quality write and active-mode read.",
     args: [{ name: "quality", kind: "enum", description: "A tier; the resolution name it maps to is accepted too." }],
-    ...accepts<RecordingQualityName>(),
+    ...accepts<RecordingQualityName | "720P" | "1080P" | "3K">(),
     write: (v, ctx) => {
-      const q = resolveRecordingQualityTier(v);
+      const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
+      const q =
+        t9000 && typeof v === "string" && ["720P", "1080P", "3K"].includes(v)
+          ? ["720P", "1080P", "3K"].indexOf(v) + 1
+          : resolveRecordingQualityTier(v);
+      if (q != null && t9000) {
+        const cfg = configObject(ctx.readParameter?.(CAMERA_CMD.RECORDING_QUALITY_SET));
+        const primary = cfg?.mode_0;
+        const secondary = cfg?.mode_1;
+        if (
+          !cfg ||
+          !Number.isInteger(cfg.cur_mode) ||
+          !primary ||
+          typeof primary !== "object" ||
+          Array.isArray(primary) ||
+          !secondary ||
+          typeof secondary !== "object" ||
+          Array.isArray(secondary) ||
+          !Number.isInteger((primary as Record<string, unknown>).quality) ||
+          !Number.isInteger((secondary as Record<string, unknown>).quality)
+        )
+          throw new Error("Recording quality requires a valid reported capture config");
+        cfg.mode_0 = { ...primary, quality: q };
+        return {
+          kind: "raw-text",
+          cmd: CAMERA_CMD.RECORDING_QUALITY_SET,
+          text: Buffer.from(JSON.stringify(cfg)).toString("base64"),
+          channel: ctx.channel,
+        };
+      }
       return q == null
         ? undefined
         : setPayload(

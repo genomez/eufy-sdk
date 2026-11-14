@@ -119,7 +119,7 @@ describe("property id integrity (cross-module)", () => {
     expect(collisions).toEqual([]);
   });
 
-  it("a `readsFrom` member borrows a real owner's payload, and never grows a write for it", () => {
+  it("a `readsFrom` member borrows a real owner payload and requires a verified merge contract for writes", () => {
     // The counterpart to the one-owner rule above, and the reason that rule needs no exception: several
     // members reading different fields of ONE payload are not two capabilities disagreeing about an id.
     //
@@ -130,8 +130,7 @@ describe("property id integrity (cross-module)", () => {
     //
     // A member WITH a param is a different case and is allowed one: it keeps its own wire and its own
     // spec, and only reaches into the owner's payload on a device that did not report that wire. That is
-    // how one property spans both clean lines. What stays forbidden in both shapes is a WRITE — setting
-    // a field inside a shared message means re-encoding the whole thing, so the owner keeps that wire.
+    // how one property spans both clean lines. Writes require a captured read-merge-write contract.
     const offenders: string[] = [];
     for (const [cap, m] of Object.entries(CAPABILITY_MODULES)) {
       const members = (m as Mod).members;
@@ -178,8 +177,9 @@ describe("property id integrity (cross-module)", () => {
         }
         // The borrowed value is a field of someone else's message; only a decode can reach it.
         if (v.decode === undefined) offenders.push(`${where} → readsFrom without a decode`);
-        // Never a write, whichever shape: the owner keeps the wire the payload rides on.
-        if (v.write !== undefined) offenders.push(`${where} → readsFrom AND a write`);
+        // A captured merge contract is required to preserve the owner payload.
+        if (v.write !== undefined && (!v.readMergeWrite || v.provenance !== "verified"))
+          offenders.push(`${where} → readsFrom write without a verified read-merge-write contract`);
         // A member must not claim the OWNER's id as its own — that is the two-specs-one-param failure.
         const ownerParam = owner?.param ?? (typeof v.readsFrom === "string" ? undefined : v.readsFrom.param);
         if (ownerParam !== undefined && v.param === ownerParam) {

@@ -146,7 +146,13 @@ describe("light capability module", () => {
     expect(LIGHT.capability).toBe("light");
     // `colorTemp` is absent: write-only, with no read measured. The master switch's own read evidence is
     // in the describe below.
-    expect(LIGHT.properties.map((p) => p.name)).toEqual(["light", "brightness", "spotlightEnabled"]);
+    expect(LIGHT.properties.map((p) => p.name)).toEqual([
+      "motionLightEnabled",
+      "lightSchedule",
+      "light",
+      "brightness",
+      "spotlightEnabled",
+    ]);
   });
 
   it("detects only from real SPOTLIGHT params (NOT 1045 status LED)", () => {

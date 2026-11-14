@@ -56,7 +56,7 @@ import type { MemberDeps } from "./capabilities/members.js";
 import type { AvailabilityContext } from "./capabilities/types.js";
 import { paramDef, namespaceForCodec, type ParamNamespace } from "./param-namespace.js";
 import { SECURITY_PARAMS } from "./param-dictionary.js";
-import { CAMERA, CAMERA_MEMBERS } from "./capabilities/camera.js";
+import { CAMERA, CAMERA_MEMBERS, T9000_RECORDING_QUALITY_TIERS } from "./capabilities/camera.js";
 
 /**
  * Decode an encoded wire value (base64-wrapped JSON or a JSON string) to its structured form —
@@ -229,6 +229,12 @@ const SHAPE_RECORDING_DECODER = CAMERA_MEMBERS.recordingQuality.decode;
 const SHAPE_RECORDING_METADATA = {
   member: Object.getOwnPropertyDescriptors(CAMERA_MEMBERS.recordingQuality),
   spec: Object.getOwnPropertyDescriptors(CAMERA.properties!.find((spec) => spec.paramType === 2731)!),
+  t9000Spec: Object.getOwnPropertyDescriptors({
+    ...CAMERA.properties!.find((spec) => spec.paramType === 2731)!,
+    kind: "enum",
+    enumValues: T9000_RECORDING_QUALITY_TIERS,
+  }),
+  t9000EnumValues: Object.getOwnPropertyDescriptors(T9000_RECORDING_QUALITY_TIERS),
   decodedValues: Object.getOwnPropertyDescriptors(CAMERA_MEMBERS.recordingQuality.decodedValues),
   enumValues: Object.getOwnPropertyDescriptors(CAMERA_MEMBERS.recordingQuality.enumValues),
 };
@@ -348,7 +354,10 @@ export class Device {
   /** Last stated classification and topology facts; partial records do not erase them. */
   private recordFacts: Omit<CloudRecord, "params" | "dpParams"> = {};
   /** Parent identity supplied by the roster owner, independently of this device's parameter evidence. */
-  private stationContext?: Pick<AvailabilityContext, "stationDeviceType" | "stationModel">;
+  private stationContext?: Pick<
+    AvailabilityContext,
+    "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand"
+  >;
   /** The record's `device_name` as stated, before the {@link modelName} fallback is applied. */
   private deviceName?: string;
   /** Live property values, keyed by property name (or `unknown_<pt>`). */
@@ -493,14 +502,23 @@ export class Device {
   }
 
   /** Re-project the manifest and bound members when the covering station's identity changes. */
-  setStationContext(ctx: Pick<AvailabilityContext, "stationDeviceType" | "stationModel">): void {
+  setStationContext(
+    ctx: Pick<AvailabilityContext, "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand">,
+  ): void {
     if (
       this.stationContext &&
       this.stationContext.stationDeviceType === ctx.stationDeviceType &&
-      this.stationContext.stationModel === ctx.stationModel
+      this.stationContext.stationModel === ctx.stationModel &&
+      this.stationContext.refusedCommandKinds === ctx.refusedCommandKinds &&
+      this.stationContext.acceptsCommand === ctx.acceptsCommand
     )
       return;
-    this.stationContext = { stationDeviceType: ctx.stationDeviceType, stationModel: ctx.stationModel };
+    this.stationContext = {
+      stationDeviceType: ctx.stationDeviceType,
+      stationModel: ctx.stationModel,
+      refusedCommandKinds: ctx.refusedCommandKinds,
+      acceptsCommand: ctx.acceptsCommand,
+    };
     this.reresolve({});
   }
 
@@ -514,12 +532,19 @@ export class Device {
     this.reportedIds.set(namespace, ids);
   }
 
+  /** Read retained raw parameter state without invoking getters or the freshness policy. */
+  private readonly readBoundParameter = (param: number): unknown => {
+    const spec = this.specByParam.get(param)?.spec;
+    return this.state.get(spec?.name ?? `${UNKNOWN_PARAM_PREFIX}${param}`)?.value;
+  };
+
   /** Current classification and reported-ID evidence over the supplied route context. */
   private bindingContext(ctx: CommandContext): CommandContext {
     const catalogContext = ctx.dpCatalog ? ctx : this.binding?.ctx;
     return {
       ...ctx,
       ...this.stationContext,
+      readParameter: this.readBoundParameter,
       codec: this.codec,
       model: this.recordFacts.model,
       deviceType: this.recordFacts.deviceType,
@@ -931,7 +956,12 @@ export class Device {
       const binding = this.specByParam.get(2731);
       if (binding === undefined) return;
       const spec = shapeMetadataField(binding, "spec");
-      guardShapeMetadata(spec, SHAPE_RECORDING_METADATA.spec);
+      guardShapeMetadata(
+        spec,
+        shapeMetadataField(spec, "enumValues") === T9000_RECORDING_QUALITY_TIERS
+          ? SHAPE_RECORDING_METADATA.t9000Spec
+          : SHAPE_RECORDING_METADATA.spec,
+      );
       if (
         shapeMetadataField(binding, "invert") !== false ||
         shapeMetadataField(spec, "name") !== "recordingQuality" ||
@@ -947,6 +977,7 @@ export class Device {
       guardShapeMetadata(member, SHAPE_RECORDING_METADATA.member);
       guardShapeMetadata(shapeMetadataField(member, "decodedValues"), SHAPE_RECORDING_METADATA.decodedValues, true);
       guardShapeMetadata(shapeMetadataField(member, "enumValues"), SHAPE_RECORDING_METADATA.enumValues);
+      guardShapeMetadata(T9000_RECORDING_QUALITY_TIERS, SHAPE_RECORDING_METADATA.t9000EnumValues);
       if (
         shapeMetadataField(member, "param") !== 2731 ||
         shapeMetadataField(member, "type") !== "string" ||
@@ -959,7 +990,6 @@ export class Device {
         "readAliases",
         "available",
         "readAvailable",
-        "enumValuesFor",
         "coerce",
         "kind",
         "unit",

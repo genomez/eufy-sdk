@@ -12,6 +12,8 @@ import type { CusPushAlarmType } from "../push-events.js";
 import type { Capability, CloudRecord, Codec, PropertyChange, PropertySpec } from "../types.js";
 import {
   bindMembers,
+  commandRoutable,
+  writeRoutable,
   hasRequiredCapabilities,
   installs,
   memberWrite,
@@ -58,6 +60,7 @@ export {
   RecordingQuality,
   type RecordingQualityName,
   RECORDING_QUALITY_TIERS,
+  T9000_RECORDING_QUALITY_TIERS,
   StreamingQuality,
   type StreamingQualityName,
   STREAMING_QUALITY_TIERS,
@@ -618,7 +621,7 @@ export function buildCommand(
   for (const m of MODULES) {
     if (!has.has(m.capability)) continue;
     const cmd = memberCommand(m, action, value, ctx) ?? m.buildCommand?.(action, value, ctx);
-    if (cmd !== undefined) return cmd;
+    if (cmd !== undefined && commandRoutable(cmd, ctx)) return cmd;
   }
   return undefined;
 }
@@ -943,7 +946,9 @@ function memberCommand(
       throw new Error(`${m.capability}: ${name} write wire unverified — confirm it on a device before sending`);
     }
     if (!member.write || !installs(member, ctx)) continue;
-    return memberWrite(name, member, claims ? value : (aliased as boolean | number | string), ctx);
+    const cmd = memberWrite(name, member, claims ? value : (aliased as boolean | number | string), ctx);
+    if (!commandRoutable(cmd, ctx)) continue;
+    return cmd;
   }
   return undefined;
 }
@@ -1148,6 +1153,12 @@ export function scalarPropertySpec(
   const entry = propertyMember(capabilities, spec, ctx);
   if (!entry) return { ...spec, unexposed: true };
   const projected = scalarSpec(spec, entry.member);
+  if (ctx.refusedCommandKinds || ctx.acceptsCommand)
+    projected.writable =
+      entry.member.writtenElsewhere === true ||
+      (entry.member.write !== undefined &&
+        !entry.member.unverified &&
+        writeRoutable(entry.member, { channel: 0, codec: "camera", paramIds: new Set(), ...ctx }));
   return entry.member.boundedStateWrites?.(ctx) ? { ...projected, boundedStateWrites: true } : projected;
 }
 

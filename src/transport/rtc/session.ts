@@ -170,14 +170,14 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       if (this.connected || this.closed) return;
       this.note("command_channel", "observed");
       this.connected = true;
-      this.logger.debug(`[rtc] ${this.opts.stationSn} command channel open`);
+      this.logger.debug(`[rtc] command channel open`);
       this.emit("connected");
     });
     // The command channel IS the session: if it goes, stop reporting connected even when the peer
     // connection itself is still nominally up.
     this.peer.on("commandChannelClosed", () => {
       if (!this.connected || this.closed) return;
-      this.logger.debug(`[rtc] ${this.opts.stationSn} command channel closed`);
+      this.logger.debug(`[rtc] command channel closed`);
       this.closeWithOrigin("command_channel_closed");
     });
     this.peer.on("connectionState", (state) => {
@@ -266,7 +266,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       throw error;
     }
     this.assertOpen();
-    this.logger.debug(`[rtc] ${this.opts.stationSn} authenticated — scall`);
+    this.logger.debug(`[rtc] authenticated — scall`);
     this.note("call", "started");
     try {
       this.signaling.sendCall(this.channelId);
@@ -448,7 +448,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       this.clearGrantDeadline();
       this.note("call_retry", "observed");
       this.callRetries++;
-      this.logger.warn(`[rtc] ${this.opts.stationSn} scall ${status}, retry ${this.callRetries}`);
+      this.logger.warn(`[rtc] scall ${status}, retry ${this.callRetries}`);
       try {
         this.signaling.sendHangup(this.channelId);
       } catch {
@@ -543,6 +543,6 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       this.note("answer", "failed");
       throw error;
     }
-    this.logger.debug(`[rtc] ${this.opts.stationSn} answered the hub's offer`);
+    this.logger.debug(`[rtc] answered the hub's offer`);
   }
 }

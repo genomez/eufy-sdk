@@ -38,6 +38,7 @@ import {
   isRenewalInformationRead,
   markRenewalInformationRead,
 } from "../transport/rtc/retired-information-read.js";
+import { RTC_CONTROL_COMMAND_KINDS, rtcCommandRoutable } from "../transport/rtc/control-command.js";
 import { RtcCommandRouter } from "../transport/rtc/command-router.js";
 import type { RecentPersonCropOptions, RecentPersonCropResult } from "../transport/rtc/recent-person-crops.js";
 import type { StationPersonRosterOptions, StationPersonRosterResult } from "../transport/rtc/station-person-roster.js";
@@ -155,7 +156,7 @@ import {
   type RawParams,
 } from "../model/index.js";
 import { isHomeBase } from "../model/device-family.js";
-import { namespaceForCodec } from "../model/param-namespace.js";
+import { paramDef, namespaceForCodec } from "../model/param-namespace.js";
 import { DeviceRegistry, type DeviceRecord, type ParamChange } from "./device-registry.js";
 import type {
   SdkErrorOrigin,
@@ -182,6 +183,29 @@ export type {
   WaitForRealtimeOptions,
   PropertyExecutionOptions,
 } from "./types.js";
+
+/** Security parameter declarations prohibit storing binary scalar bodies in string-valued slots. */
+function rtcControlAdmission(command: Command): boolean {
+  const scalar =
+    command.kind === "set-param" ? command.param : command.kind === "p2p-station-scalar" ? command.cmd : undefined;
+  return rtcCommandRoutable(command) && (scalar === undefined || paramDef("security", scalar)?.type !== "string");
+}
+
+/** Ordinary portal intents that the RTC control serializer cannot carry. */
+const RTC_REFUSED_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set(
+  (
+    [
+      "set-param",
+      "set-json",
+      "set-payload",
+      "set-json-raw",
+      "raw-text",
+      "p2p-station-scalar",
+      "p2p-int-string",
+      "p2p-privacy-burst",
+    ] as const
+  ).filter((kind) => !RTC_CONTROL_COMMAND_KINDS.has(kind)),
+);
 
 /** Private read-binding topology retained without changing the shared command contract. */
 type ReadContext = CommandContext & { stationSerial?: string };
@@ -802,6 +826,7 @@ export class EufyMega extends EventEmitter {
       onFrame: (stationSn, f) => this.onP2PFrame(stationSn, f),
     });
     this.rtc = new RtcCommandRouter({
+      scalarParamAllowed: (param) => paramDef("security", param)?.type !== "string",
       recordings: opts.rtc?.recordings,
       recordingsAllowed: (scope) => this.recordingsAllowed(scope),
       recordingsTopology: () => this.getInventoryScope(),
@@ -4457,10 +4482,18 @@ export class EufyMega extends EventEmitter {
   }
 
   /** Parent family facts from the same cached station link used by command routing; no I/O. */
-  private parentStationContext(dev: EufyDevice): Pick<CommandContext, "stationDeviceType" | "stationModel"> {
+  private parentStationContext(
+    dev: EufyDevice,
+  ): Pick<CommandContext, "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand"> {
     const stationSn = dev.stationSn || dev.sn;
     const station = stationSn !== dev.sn ? this.registry.list().find((entry) => entry.sn === stationSn) : undefined;
-    return { stationDeviceType: cachedDeviceType(station), stationModel: station?.model };
+    const rtc = RtcCommandRouter.claimsDevice(station ?? dev);
+    return {
+      stationDeviceType: cachedDeviceType(station),
+      stationModel: station?.model,
+      refusedCommandKinds: rtc ? RTC_REFUSED_COMMAND_KINDS : undefined,
+      acceptsCommand: rtc ? rtcControlAdmission : undefined,
+    };
   }
 
   /** Refresh held manifests after any roster load, including loads initiated by a per-device read. */
@@ -4540,6 +4573,7 @@ export class EufyMega extends EventEmitter {
       // Topology as the record states it: a parent that isn't the device itself means HomeBase-attached.
       homeBaseAttached: !!rec.parentSn && rec.parentSn !== sn,
       ...this.parentStationContext(dev),
+      readParameter: (param) => rec.params[param],
       dpCatalog: resolved.codec === "vacuum" || resolved.codec === "mower" ? dpCatalog : undefined,
     };
   }

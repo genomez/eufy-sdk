@@ -1,0 +1,172 @@
+import { describe, expect, it } from "vitest";
+import { buildCommand, describeCapabilities } from "../index.js";
+import { bind } from "./bind.js";
+import type { CommandContext } from "../types.js";
+import type { CameraActions } from "../camera.js";
+import type { LightActions } from "../light.js";
+import { Device } from "../../device.js";
+
+const ctx: CommandContext = {
+  codec: "camera",
+  deviceType: 47,
+  model: "T8425",
+  stationModel: "T9000",
+  channel: 2,
+  homeBaseAttached: true,
+  paramIds: new Set([1045, 2731, 1421, 1422, 1401, 1403]),
+};
+const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64");
+const config = { cur_mode: 1, mode_0: { quality: 3, retained: true }, mode_1: { quality: 2 }, extra: [1, 2] };
+const motion = {
+  enable: 1,
+  time: 30,
+  brightness: 50,
+  mode: 1,
+  schedule: [],
+  sunset2rise: 0,
+  latitude: "private-latitude",
+  longtitude: "private-longitude",
+  unknown: { preserved: true },
+};
+
+describe("T9000 capture settings", () => {
+  it.each([config, JSON.stringify(config), encode(config), Buffer.from(encode(config)).toString("base64")])(
+    "merges only mode_0.quality in each supported report encoding",
+    (raw) => {
+      const command = buildCommand("recordingQuality", 2, { ...ctx, readParameter: () => raw });
+      expect(command?.kind).toBe("raw-text");
+      if (command?.kind !== "raw-text") throw new Error("Missing raw-text route");
+      expect(command.cmd).toBe(2731);
+      expect(JSON.parse(Buffer.from(command.text, "base64").toString())).toEqual({
+        ...config,
+        mode_0: { ...config.mode_0, quality: 2 },
+      });
+      expect(config.mode_0.quality).toBe(3);
+    },
+  );
+  it.each([undefined, "bad", {}, [], { cur_mode: 0, mode_0: { quality: 2 } }, { ...config, mode_1: [] }])(
+    "refuses a missing or malformed capture config",
+    (raw) => {
+      expect(() => buildCommand("recordingQuality", 2, { ...ctx, readParameter: () => raw })).toThrow(/valid reported/);
+    },
+  );
+  it("publishes resolution labels while retaining the active-mode read", () => {
+    const { acts } = bind<CameraActions>("camera", ctx, { read: () => ({ value: encode(config) }) });
+    expect(acts.recordingQuality).toBe(2);
+    const cap = describeCapabilities({ camera: acts }, ctx)[0]!;
+    expect(cap.reads.find((r) => r.accessor === "recordingQuality")).toMatchObject({
+      kind: "enum",
+      values: [1, 2, 3],
+      labels: { 1: "720P", 2: "1080P", 3: "3K" },
+    });
+  });
+  it.each(["720P", "1080P", "3K", 1, 2, 3])("accepts tier %s", (value) => {
+    expect(buildCommand("recordingQuality", value, { ...ctx, readParameter: () => config })?.kind).toBe("raw-text");
+  });
+  it.each([0, 4, "nonsense"])("refuses invalid recording tier %s", (value) => {
+    expect(() => buildCommand("recordingQuality", value, { ...ctx, readParameter: () => config })).toThrow(
+      /valid value/,
+    );
+  });
+  it("reads the latest bound device value on every merge", async () => {
+    const dev = Device.fromRecord("fixture-camera", {
+      deviceType: 47,
+      model: "T8425",
+      params: { 2731: encode(config) },
+    });
+    const sent: unknown[] = [];
+    dev.bindActions(ctx, {
+      dispatch: async (command) => {
+        sent.push(command);
+      },
+    });
+    dev.applyParams({ 2731: encode({ ...config, cur_mode: 0, mode_1: { quality: 1 } }) });
+    await dev.camera!()!.setRecordingQuality!(2);
+    const command = sent[0] as { text: string };
+    expect(JSON.parse(Buffer.from(command.text, "base64").toString()).mode_1).toEqual({ quality: 1 });
+  });
+  it("preserves the P2P decoder's refusal of an unparsed wrapped string", () => {
+    const raw = Buffer.from(encode(config)).toString("base64");
+    const p2p = bind<CameraActions>("camera", { ...ctx, stationModel: "T8030" }, { read: () => ({ value: raw }) }).acts;
+    const rtc = bind<CameraActions>("camera", ctx, { read: () => ({ value: raw }) }).acts;
+    expect(p2p.recordingQuality).toBeUndefined();
+    expect(rtc.recordingQuality).toBe(2);
+  });
+
+  it("keeps the published P2P recording wire and LED wire unchanged", () => {
+    const p2p = { ...ctx, stationModel: "T8030" };
+    expect(buildCommand("recordingQuality", 2, p2p)).toEqual({
+      kind: "set-payload",
+      cmd: 2731,
+      payload: { channel: 0, mode: 0, primary_view: 0, quality: 2 },
+      channel: 2,
+      mValue3: 0,
+      form: "auto",
+    });
+    expect(buildCommand("statusLed", true, p2p)).toMatchObject({
+      kind: "set-param",
+      param: 1045,
+      value: 1,
+      form: "int-string",
+    });
+    expect(buildCommand("statusLed", true, ctx)).toMatchObject({
+      kind: "set-param",
+      param: 1045,
+      value: 1,
+      form: "direct-binary",
+    });
+  });
+});
+
+describe("T9000 full floodlight configs", () => {
+  it.each([
+    ["motionLightEnabled", false, { enable: 0 }],
+    ["motionLightDuration", 45, { time: 45 }],
+    ["motionLightBrightness", 70, { brightness: 70 }],
+    ["motionLightMode", 2, { mode: 2 }],
+  ] as const)("%s preserves all unrelated fields", (name, value, patch) => {
+    const command = buildCommand(name, value, { ...ctx, readParameter: () => encode(motion) });
+    expect(command).toMatchObject({
+      kind: "set-payload",
+      cmd: 1422,
+      mValue3: 0,
+      channel: 2,
+      payload: { ...motion, ...patch },
+    });
+  });
+  it("merges schedule entries without replacing location or vendor fields", () => {
+    const current = { ...motion, schedule: [{ start: "18:00", end: "20:00", weekdays: [1] }] };
+    const schedule = [{ ...current.schedule[0], start: "19:00" }];
+    expect(
+      buildCommand("lightSchedule", JSON.stringify(schedule), { ...ctx, readParameter: () => current }),
+    ).toMatchObject({ kind: "set-payload", cmd: 1421, payload: { ...current, schedule } });
+  });
+  it.each([undefined, "bad", {}, { enable: 1 }])("refuses unavailable or partial light configs", (raw) => {
+    expect(() => buildCommand("motionLightEnabled", true, { ...ctx, readParameter: () => raw })).toThrow(
+      /valid reported/,
+    );
+    expect(() => buildCommand("lightSchedule", "[]", { ...ctx, readParameter: () => raw })).toThrow(/valid reported/);
+  });
+  it.each(["{}", "bad", "null"])("refuses invalid schedule %s", (value) => {
+    expect(() => buildCommand("lightSchedule", value, { ...ctx, readParameter: () => motion })).toThrow(/JSON array/);
+  });
+  it("reads typed members from their single owner payload", () => {
+    const { acts } = bind<LightActions>("light", ctx, { read: () => ({ value: motion }) });
+    expect([
+      acts.motionLightEnabled,
+      acts.motionLightDuration,
+      acts.motionLightBrightness,
+      acts.motionLightMode,
+    ]).toEqual([true, 30, 50, 1]);
+  });
+  it("makes the existing composite method preserve the reported config", async () => {
+    const { acts, sent } = bind<LightActions>("light", { ...ctx, readParameter: () => motion });
+    await acts.setAutoSpotlight(false, { time: 45 });
+    expect(sent[0]).toMatchObject({ payload: { ...motion, enable: 0, time: 45 } });
+  });
+  it("withholds the new RTC-specific members from P2P cameras", () => {
+    const { acts } = bind<LightActions>("light", { ...ctx, stationModel: "T8030" });
+    expect(acts.motionLightEnabled).toBeUndefined();
+    expect(acts.setMotionLightDuration).toBeUndefined();
+  });
+});

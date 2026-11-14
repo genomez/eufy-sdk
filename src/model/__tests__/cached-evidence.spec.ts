@@ -1111,6 +1111,7 @@ describe("held recording-quality shape", () => {
       const callback = vi.fn(() => {
         throw new Error("private-metadata-callback");
       });
+      const original = Object.getOwnPropertyDescriptor(CAMERA_MEMBERS.recordingQuality, field);
       Object.defineProperty(CAMERA_MEMBERS.recordingQuality, field, { value: callback, configurable: true });
       try {
         assertShape(device.getCachedParameterShape(2731), {
@@ -1120,12 +1121,13 @@ describe("held recording-quality shape", () => {
         });
         expect(callback).not.toHaveBeenCalled();
       } finally {
-        delete (CAMERA_MEMBERS.recordingQuality as unknown as Record<string, unknown>)[field];
+        if (original) Object.defineProperty(CAMERA_MEMBERS.recordingQuality, field, original);
+        else delete (CAMERA_MEMBERS.recordingQuality as unknown as Record<string, unknown>)[field];
       }
     },
   );
 
-  it.each(["readAvailable", "enumValuesFor", "coerce", "kind", "unit", "writtenElsewhere"])(
+  it.each(["readAvailable", "coerce", "kind", "unit", "writtenElsewhere"])(
     "refuses inherited canonical metadata %s without evaluating it",
     (field) => {
       const device = shaped({ mode_0: { quality: 2 } });
@@ -1144,6 +1146,23 @@ describe("held recording-quality shape", () => {
       }
     },
   );
+
+  it("retains own canonical enum labels without evaluating an inherited callback", () => {
+    const device = shaped({ mode_0: { quality: 2 } });
+    const getter = vi.fn(() => {
+      throw new Error("private-inherited-callback");
+    });
+    Object.defineProperty(Object.prototype, "enumValuesFor", { get: getter, configurable: true });
+    try {
+      assertShape(device.getCachedParameterShape(2731), {
+        status: "inspected",
+        decoderDecision: "would-accept-numeric-tier",
+      });
+      expect(getter).not.toHaveBeenCalled();
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).enumValuesFor;
+    }
+  });
 
   it.each(["decodedValues", "enumValues"] as const)("refuses replaced %s proxies without metadata traps", (field) => {
     const device = shaped({ mode_0: { quality: 2 } });

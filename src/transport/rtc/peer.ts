@@ -672,8 +672,8 @@ export class RtcPeer extends EventEmitter<RtcPeerEvents> {
   private addNow(candidate: string): void {
     try {
       this.pc?.addRemoteCandidate(candidate, HUB_SDP_MID);
-    } catch (e) {
-      this.logger.warn(`[rtc] addRemoteCandidate failed: ${e instanceof Error ? e.message : String(e)}`);
+    } catch {
+      this.logger.warn("[rtc] addRemoteCandidate failed");
     }
   }
 
