@@ -501,7 +501,7 @@ export class Device {
     return gained;
   }
 
-  /** Re-project the manifest and bound members when the covering station's identity changes. */
+  /** Re-project the manifest and bound members, promoting retained unknown parameters without refreshing their timestamps. */
   setStationContext(
     ctx: Pick<AvailabilityContext, "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand">,
   ): void {
@@ -520,6 +520,11 @@ export class Device {
       acceptsCommand: ctx.acceptsCommand,
     };
     this.reresolve({});
+    for (const [name, stored] of this.state) {
+      if (name !== `${UNKNOWN_PARAM_PREFIX}${stored.paramType}` || !this.specByParam.has(stored.paramType)) continue;
+      this.applyParams({ [stored.paramType]: String(stored.value) }, stored.ts);
+      this.state.delete(name);
+    }
   }
 
   /** Retain only actual supplied IDs, without manufacturing values or an observation timestamp. */
@@ -623,6 +628,7 @@ export class Device {
     const ids = this.reportedIds.get(this.namespace) ?? new Set<number>();
     for (const id of ctx.paramIds) if (Number.isFinite(id)) ids.add(id);
     this.reportedIds.set(this.namespace, ids);
+    if (ctx.stationDeviceType !== undefined || ctx.stationModel !== undefined) this.setStationContext(ctx);
     this.binding = {
       ctx: this.bindingContext(ctx),
       sink,
@@ -1194,6 +1200,7 @@ export class Device {
       bound: this.bound,
       capabilities: [...this.capabilities],
       details: describeCapabilities(this.actionMap, {
+        ...this.stationContext,
         codec: this.codec,
         model: this.model,
         capabilities: new Set(this.capabilities),
