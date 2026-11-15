@@ -359,7 +359,7 @@ export class Device {
   /** Parent identity supplied by the roster owner, independently of this device's parameter evidence. */
   private stationContext?: Pick<
     AvailabilityContext,
-    "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand"
+    "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand" | "channelIsUnambiguous"
   >;
   /** The record's `device_name` as stated, before the {@link modelName} fallback is applied. */
   private deviceName?: string;
@@ -510,14 +510,18 @@ export class Device {
 
   /** Re-project the manifest and bound members, promoting retained unknown parameters without refreshing their timestamps. */
   setStationContext(
-    ctx: Pick<AvailabilityContext, "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand">,
+    ctx: Pick<
+      AvailabilityContext,
+      "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand" | "channelIsUnambiguous"
+    >,
   ): void {
     if (
       this.stationContext &&
       this.stationContext.stationDeviceType === ctx.stationDeviceType &&
       this.stationContext.stationModel === ctx.stationModel &&
       this.stationContext.refusedCommandKinds === ctx.refusedCommandKinds &&
-      this.stationContext.acceptsCommand === ctx.acceptsCommand
+      this.stationContext.acceptsCommand === ctx.acceptsCommand &&
+      this.stationContext.channelIsUnambiguous === ctx.channelIsUnambiguous
     )
       return;
     this.stationContext = {
@@ -525,6 +529,7 @@ export class Device {
       stationModel: ctx.stationModel,
       refusedCommandKinds: ctx.refusedCommandKinds,
       acceptsCommand: ctx.acceptsCommand,
+      channelIsUnambiguous: ctx.channelIsUnambiguous,
     };
     this.reresolve({});
     for (const [name, stored] of this.state) {

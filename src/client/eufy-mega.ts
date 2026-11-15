@@ -4522,15 +4522,25 @@ export class EufyMega extends EventEmitter {
   /** Parent family facts from the same cached station link used by command routing; no I/O. */
   private parentStationContext(
     dev: EufyDevice,
-  ): Pick<CommandContext, "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand"> {
+  ): Pick<
+    CommandContext,
+    "stationDeviceType" | "stationModel" | "refusedCommandKinds" | "acceptsCommand" | "channelIsUnambiguous"
+  > {
     const stationSn = dev.stationSn || dev.sn;
     const station = stationSn !== dev.sn ? this.registry.list().find((entry) => entry.sn === stationSn) : undefined;
     const rtc = RtcCommandRouter.claimsDevice(station ?? dev);
+    const channel = (dev.raw as { device_channel?: unknown } | undefined)?.device_channel;
     return {
       stationDeviceType: cachedDeviceType(station),
       stationModel: station?.model,
       refusedCommandKinds: rtc ? RTC_REFUSED_COMMAND_KINDS : undefined,
       acceptsCommand: rtc ? rtcControlAdmission : undefined,
+      channelIsUnambiguous:
+        typeof channel === "number" &&
+        Number.isInteger(channel) &&
+        channel >= 0 &&
+        channel < 255 &&
+        this.registry.serialForFrame(stationSn, channel) === dev.sn,
     };
   }
 

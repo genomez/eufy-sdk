@@ -552,9 +552,14 @@ export const MOTION_MEMBERS = {
    * 1298 holds the detailed AI-type BITMASK (live-observed: `0x30000` enabled-base | type bits, e.g. a
    * T8425 reads `0x3000f`). Cams also report 1299 (`hbAiDetectType`) but that is a separate, simpler
    * value (1) — NOT this bitmask, so 1298 is the read/write id.
+   * T9000 targets the uniquely assigned device channel in both the portal header and payload;
+   * other stations retain outer channel zero with the device channel inside the payload.
    */
   aiDetectType: {
     param: MOTION_CMD.AI_DETECT_TYPE,
+    writeAvailable: (ctx) =>
+      !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
+      ctx.channelIsUnambiguous === true,
     type: "number",
     kind: "bitfield",
     decode: decodeAiDetectTypeParam,
@@ -569,7 +574,14 @@ export const MOTION_MEMBERS = {
       requireFamily("aiDetectType", ctx, "camera");
       const n = Number(v);
       if (!Number.isInteger(n) || n < 0) return undefined;
-      return setPayload(MOTION_CMD.AI_DETECT_TYPE, { ai_detect_type: n, channel: ctx.channel }, ctx, 0, 0, "auto");
+      return setPayload(
+        MOTION_CMD.AI_DETECT_TYPE,
+        { ai_detect_type: n, channel: ctx.channel },
+        ctx,
+        0,
+        isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ? ctx.channel : 0,
+        "auto",
+      );
     },
   },
   /**

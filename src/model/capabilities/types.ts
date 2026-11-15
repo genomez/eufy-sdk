@@ -271,6 +271,8 @@ export interface AvailabilityContext {
   stationDeviceType?: number;
   /** Covering station model, including when its cloud device_type is absent. */
   stationModel?: string;
+  /** Whether the cached roster uniquely assigns this device a valid attached channel. */
+  channelIsUnambiguous?: boolean;
 }
 
 export interface CommandContext extends AvailabilityContext {
