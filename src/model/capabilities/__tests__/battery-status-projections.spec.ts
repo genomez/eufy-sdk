@@ -99,6 +99,16 @@ describe("battery status scalar projections", () => {
     expect(dev.getProperty("solarPanelConnected")).toBeUndefined();
   });
 
+  it("backfills solarPanelConnected when 2111 first arrives after resolve", () => {
+    const dev = Device.fromRecord("fixture-camera", { model: "T8171", params: { 1101: "50" } });
+    expect(dev.properties.map((p) => p.name)).not.toContain("solarPanelConnected");
+    dev.applyParams({ 2111: "4" }, 1234);
+    expect(dev.getPropertyValue("charging")).toBe(true);
+    dev.reresolve({ params: { 2111: "4" } });
+    expect(dev.properties.map((p) => p.name)).toContain("solarPanelConnected");
+    expect(dev.getProperty("solarPanelConnected")).toMatchObject({ value: true, paramType: 2111, ts: 1234 });
+  });
+
   it("keeps the query-only 6482 schema unexposed and out of typed reads", () => {
     const dev = Device.fromRecord("fixture-camera", { model: "T8171", params: { 1101: "50", 6482: "1" } });
     const ctx = { ...context(false), paramIds: new Set([1101, 6482]) };

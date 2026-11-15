@@ -522,8 +522,10 @@ export class Device {
       next.name !== this.modelName ||
       next.source !== this.source ||
       !sameManifest(properties, this.properties)
-    )
+    ) {
       this.resolveInto({ ...next, capabilities, properties });
+      this.backfillProjections();
+    }
     this.propertyReadContext = {
       ...this.propertyReadContext,
       ...this.stationContext,
@@ -535,6 +537,36 @@ export class Device {
     };
     if (this.binding) this.rebuildBinding();
     return gained;
+  }
+
+  /**
+   * Give a property that a re-resolve just added the value its param already carries. A derived spec
+   * (e.g. solarPanelConnected beside charging on 2111) can appear only once its param is reported; if
+   * that param first arrived by realtime, only the older sibling was projected, and the poll skips ids
+   * realtime already knows — so without this the new property would stay empty until the next report.
+   * Projects only from retained raw values that a sibling spec already projected, keeps that sibling's
+   * timestamp, and touches nothing else (no write observation, no change notification).
+   */
+  private backfillProjections(): void {
+    const raw = this.rawParameters.get(this.namespace);
+    if (!raw) return;
+    for (const [pt, specs] of this.projectionsByParam) {
+      if (!raw.has(pt)) continue;
+      // Only a named sibling in the same projection group counts: a param held as unknown/withheld
+      // gains its spec on the next fresh report, which announces it (see rebind-reads.spec.ts).
+      const sibling = specs.map((s) => this.state.get(s.name)).find((s) => s?.paramType === pt);
+      if (!sibling) continue;
+      const hit = this.specByParam.get(pt);
+      const def = this.withheld.has(pt) ? undefined : paramDef(this.namespace, pt);
+      for (const spec of specs) {
+        if (this.state.has(spec.name)) continue;
+        const rawVal = raw.get(pt)!;
+        const value: ParamValue | undefined = def?.encoding
+          ? decodeEncoded(rawVal, def.encoding)
+          : coerce(spec, rawVal, spec === hit?.spec ? hit.invert : spec.invert, this.logger);
+        if (value !== undefined) this.state.set(spec.name, { name: spec.name, paramType: pt, value, ts: sibling.ts });
+      }
+    }
   }
 
   /** Re-project the manifest and bound members, promoting retained unknown parameters without refreshing their timestamps. */
