@@ -240,6 +240,20 @@ export const RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
 /** T9000 recording-resolution labels; tier 1 is offered but has not been verified live. */
 export const T9000_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = { 1: "720P", 2: "1080P", 3: "3K" };
 
+/** T8416 recording tiers observed in the app; the 4K raw tier is unverified. */
+const T9000_T8416_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
+  1: "720P",
+  2: "1080P",
+  3: "2K",
+};
+
+/** Resolution labels for a T9000-attached camera's recording tiers. */
+function t9000RecordingQualityTiers(model: string | undefined): Readonly<Record<number, string>> {
+  return model?.trim().toUpperCase().startsWith("T8416")
+    ? T9000_T8416_RECORDING_QUALITY_TIERS
+    : T9000_RECORDING_QUALITY_TIERS;
+}
+
 /**
  * Live-view quality names — the recording tiers plus `Auto`, which 2730 offers and 2731 does not: the
  * camera picks a tier from the link instead of being pinned to one.
@@ -768,20 +782,21 @@ export const CAMERA_MEMBERS = {
     enumValues: RECORDING_QUALITY_TIERS,
     enumValuesFor: (ctx) =>
       isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel })
-        ? T9000_RECORDING_QUALITY_TIERS
+        ? t9000RecordingQualityTiers(ctx.model)
         : undefined,
     description:
       "Recording quality tier (2731). T9000 uses exact base64 text of the reported capture config, " +
       "changing only mode_0.quality and preserving cur_mode, mode_1 and all other fields. " +
-      "T9000 labels are 1 = 720P (not live-tested), 2 = 1080P, 3 = 3K. " +
+      "T9000 labels are 1 = 720P (not live-tested), 2 = 1080P, 3 = 2K on T8416 or 3K otherwise. " +
       "Other stations retain the 1350 SET_PAYLOAD quality write and active-mode read.",
     args: [{ name: "quality", kind: "enum", description: "A tier; the resolution name it maps to is accepted too." }],
-    ...accepts<RecordingQualityName | "720P" | "1080P" | "3K">(),
+    ...accepts<RecordingQualityName | "720P" | "1080P" | "2K" | "3K">(),
     write: (v, ctx) => {
       const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
       const q =
-        t9000 && typeof v === "string" && ["720P", "1080P", "3K"].includes(v)
-          ? ["720P", "1080P", "3K"].indexOf(v) + 1
+        t9000 && typeof v === "string"
+          ? Number(Object.entries(t9000RecordingQualityTiers(ctx.model)).find(([, label]) => label === v)?.[0]) ||
+            resolveRecordingQualityTier(v)
           : resolveRecordingQualityTier(v);
       if (q != null && t9000) {
         return parameterCommand(

@@ -63,6 +63,37 @@ describe("T9000 capture settings", () => {
   it.each(["720P", "1080P", "3K", 1, 2, 3])("accepts tier %s", (value) => {
     expect(buildCommand("recordingQuality", value, { ...ctx, readParameter: () => config })?.kind).toBe("raw-text");
   });
+  it.each(["T8416", "t8416", "T8416P00"])("uses verified 2K labels and raw-text writes on %s", (model) => {
+    const context = { ...ctx, model, readParameter: () => config };
+    const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: encode(config) }) });
+    expect(
+      describeCapabilities({ camera: acts }, context)[0]!.reads.find((r) => r.accessor === "recordingQuality")?.labels,
+    ).toEqual({ 1: "720P", 2: "1080P", 3: "2K" });
+    const command = buildCommand("recordingQuality", "2K", context);
+    expect(command?.kind).toBe("raw-text");
+    if (command?.kind !== "raw-text") throw new Error("Missing raw-text route");
+    expect(JSON.parse(Buffer.from(command.text, "base64").toString())).toEqual(config);
+    for (const value of ["3K", "4K", 4]) {
+      expect(() => buildCommand("recordingQuality", value, context)).toThrow(/valid value/);
+    }
+  });
+  it.each(["T8425", "T8170", "T8171"])("preserves other T9000 model labels on %s", (model) => {
+    const context = { ...ctx, model, readParameter: () => config };
+    const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: encode(config) }) });
+    expect(
+      describeCapabilities({ camera: acts }, context)[0]!.reads.find((r) => r.accessor === "recordingQuality")?.labels,
+    ).toEqual({ 1: "720P", 2: "1080P", 3: "3K" });
+    expect(() => buildCommand("recordingQuality", "2K", context)).toThrow(/valid value/);
+    expect(() => buildCommand("recordingQuality", "Auto", context)).toThrow(/valid value/);
+  });
+  it("preserves T8416 labels on other station topologies", () => {
+    const context = { ...ctx, model: "T8416", stationModel: "T8030" };
+    const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: config }) });
+    expect(
+      describeCapabilities({ camera: acts }, context)[0]!.reads.find((r) => r.accessor === "recordingQuality")?.labels,
+    ).toEqual({ 1: "HD (720P)", 2: "Full HD (1080P)", 3: "Max" });
+    expect(() => buildCommand("recordingQuality", "2K", context)).toThrow(/valid value/);
+  });
   it.each([0, 4, "nonsense"])("refuses invalid recording tier %s", (value) => {
     expect(() => buildCommand("recordingQuality", value, { ...ctx, readParameter: () => config })).toThrow(
       /valid value/,
@@ -119,6 +150,15 @@ describe("T9000 capture settings", () => {
 });
 
 describe("T9000 full floodlight configs", () => {
+  it.each([30, 60, 180, 300, 900])("writes verified timer choice %s through the composite config", (time) => {
+    expect(buildCommand("motionLightDuration", time, { ...ctx, readParameter: () => encode(motion) })).toMatchObject({
+      kind: "set-payload",
+      cmd: 1422,
+      mValue3: 0,
+      channel: 2,
+      payload: { ...motion, time },
+    });
+  });
   it.each([
     ["motionLightEnabled", false, { enable: 0 }],
     ["motionLightDuration", 45, { time: 45 }],
