@@ -572,16 +572,13 @@ export const MOTION_MEMBERS = {
       "(0x30003 → 0x8 → 0x3000b).",
     write: (v, ctx) => {
       requireFamily("aiDetectType", ctx, "camera");
+      const channel = ctx.channel;
+      const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
+      if (!Number.isInteger(channel) || channel < 0 || channel >= 255)
+        throw new Error("AI detection requires an unambiguous attached-device channel");
       const n = Number(v);
       if (!Number.isInteger(n) || n < 0) return undefined;
-      return setPayload(
-        MOTION_CMD.AI_DETECT_TYPE,
-        { ai_detect_type: n, channel: ctx.channel },
-        ctx,
-        0,
-        isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ? ctx.channel : 0,
-        "auto",
-      );
+      return setPayload(MOTION_CMD.AI_DETECT_TYPE, { ai_detect_type: n, channel }, ctx, 0, t9000 ? channel : 0, "auto");
     },
   },
   /**

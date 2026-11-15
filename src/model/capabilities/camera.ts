@@ -722,16 +722,13 @@ export const CAMERA_MEMBERS = {
       "Enum labels are best-guess. Some models omit full colour.",
     write: (v, ctx) => {
       const nv = coerceEnumValue(NightVision, v);
+      const channel = ctx.channel;
+      const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
+      if (!Number.isInteger(channel) || channel < 0 || channel >= 255)
+        throw new Error("Night vision requires an unambiguous attached-device channel");
       return nv == null
         ? undefined
-        : setPayload(
-            CAMERA_CMD.NIGHT_VISION_TYPE,
-            { channel: ctx.channel, night_sion: nv },
-            ctx,
-            0,
-            isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ? ctx.channel : 0,
-            "auto",
-          );
+        : setPayload(CAMERA_CMD.NIGHT_VISION_TYPE, { channel, night_sion: nv }, ctx, 0, t9000 ? channel : 0, "auto");
     },
   },
   /**

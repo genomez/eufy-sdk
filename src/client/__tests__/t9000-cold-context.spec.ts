@@ -58,6 +58,7 @@ function fixture(stationModel = "T9000", model = "T8425", reported: Record<numbe
   vi.spyOn(internal.registry, "record").mockResolvedValue(record);
   vi.spyOn(internal.registry, "list").mockReturnValue([camera, station]);
   vi.spyOn(internal.registry, "require").mockReturnValue(camera);
+  Object.assign(internal.registry, { devices: [camera, station] });
   const sent: Command[] = [];
   vi.spyOn(internal, "commandSinkFor").mockReturnValue({ dispatch: async (command) => void sent.push(command) });
   vi.spyOn(app.api, "post").mockRejectedValue(new Error("Unexpected network request"));
@@ -86,6 +87,71 @@ async function expectColdSettings(device: Device, sent: Command[]) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("station context on the first retained report", () => {
+  it.each([
+    ["aiDetectType", 0],
+    ["aiDetectType", 9],
+    ["nightVision", 0],
+    ["nightVision", 9],
+  ] as const)("uses the current channel from both held handles for %s on channel %s", async (property, channel) => {
+    for (const stationModel of ["T9000", "T8030"]) {
+      const { app, camera, sent, internal } = fixture(stationModel, "T8425", { 1298: "196623", 1277: "1" });
+      const held = await app.getDevice(camera.sn);
+      const fresh = await app.getDevice(camera.sn);
+      const setters = [held, fresh].map((device) =>
+        property === "aiDetectType" ? device.motion!()!.setAiDetectType! : device.camera!()!.setNightVision!,
+      );
+      camera.raw = { ...(camera.raw as Record<string, unknown>), device_channel: channel };
+      const roster = [...internal.registry.list()];
+      Object.assign(internal.registry, { devices: roster });
+      vi.mocked(internal.registry.list).mockReturnValue(roster);
+      held.setMetadataContext({ firmwareVersion: "synthetic-version" });
+      const value = property === "aiDetectType" ? 0x3000e : 2;
+      for (const set of setters) await set(value);
+      await (property === "aiDetectType" ? held.motion!()!.setAiDetectType! : held.camera!()!.setNightVision!)(value);
+      for (const command of sent) {
+        expect(command).toMatchObject({ channel: stationModel === "T9000" ? channel : 0, payload: { channel } });
+      }
+      expect(sent).toHaveLength(3);
+    }
+  });
+
+  it.each(["aiDetectType", "nightVision"] as const)(
+    "withholds held %s setters when current channel evidence is unsafe",
+    async (property) => {
+      for (const stationModel of ["T9000", "T8030"]) {
+        for (const channel of [
+          undefined,
+          "9",
+          -1,
+          1.5,
+          255,
+          256,
+          NaN,
+          Infinity,
+          "duplicate",
+          "missing-device",
+          "missing-station",
+          "changed-parent",
+        ]) {
+          const { app, camera, sent, internal } = fixture(stationModel, "T8425", { 1298: "196623", 1277: "1" });
+          const held = await app.getDevice(camera.sn);
+          await app.getDevice(camera.sn);
+          const set = property === "aiDetectType" ? held.motion!()!.setAiDetectType! : held.camera!()!.setNightVision!;
+          let roster = [...internal.registry.list()];
+          if (channel === "duplicate") roster.push({ ...camera, sn: "fixture-other-camera" });
+          else if (channel === "missing-device") roster = roster.slice(1);
+          else if (channel === "missing-station") roster = roster.slice(0, 1);
+          else if (channel === "changed-parent") camera.stationSn = "fixture-other-station";
+          else camera.raw = { ...(camera.raw as Record<string, unknown>), device_channel: channel };
+          Object.assign(internal.registry, { devices: roster });
+          vi.mocked(internal.registry.list).mockReturnValue(roster);
+          await expect(set(property === "aiDetectType" ? 0x3000e : 2)).rejects.toThrow();
+          expect(sent).toHaveLength(0);
+        }
+      }
+    },
+  );
+
   it("populates composite getters and writes on cold construction and every fresh getDevice", async () => {
     const { app, camera, sent } = fixture();
     const first = await app.getDevice(camera.sn);

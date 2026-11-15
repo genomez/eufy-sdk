@@ -565,12 +565,19 @@ export class Device {
   readonly readRawParameter = (param: number): string | number | boolean | undefined =>
     this.rawParameters.get(this.namespace)?.get(param);
 
+  /** Cache-only channel resolution for retained action objects. */
+  private currentChannel?: () => number;
+
   /** Current classification and reported-ID evidence over the supplied route context. */
   private bindingContext(ctx: CommandContext): CommandContext {
     const catalogContext = ctx.dpCatalog ? ctx : this.binding?.ctx;
+    const currentChannel = this.currentChannel;
     return {
       ...ctx,
       ...this.stationContext,
+      get channel() {
+        return currentChannel ? currentChannel() : ctx.channel;
+      },
       readParameter: this.readRawParameter,
       parameterWrites: ctx.parameterWrites ?? this.parameterWrites,
       codec: this.codec,
@@ -599,7 +606,7 @@ export class Device {
       this.binding.ctx.firmwareSubVersion === ctx.firmwareSubVersion
     )
       return;
-    this.binding = { ...this.binding, ctx: { ...this.binding.ctx, ...ctx } };
+    this.binding = { ...this.binding, ctx: this.bindingContext({ ...this.binding.ctx, ...ctx }) };
     this.propertyReadContext = this.binding.ctx;
     this.actionMap = buildActions(this.capabilities, this.binding);
   }
@@ -634,6 +641,8 @@ export class Device {
    * threading a third. The final `buildActions` arg is the live-state reader backing the capabilities' typed
    * read getters (`dev.battery()?.level`): it closes over `this.getProperty`, so a getter built once
    * here stays current as realtime/poll updates land in `this.state`.
+   * `currentChannel` optionally resolves the channel from cached roster evidence when a command is
+   * built, including through retained setters; NaN denotes an unresolved channel.
    */
   bindActions(
     ctx: CommandContext,
@@ -641,7 +650,9 @@ export class Device {
     media?: MediaProvider,
     ff09Settings?: Ff09SettingsReader,
     rawDp?: RawDpCodec,
+    currentChannel?: () => number,
   ): void {
+    this.currentChannel = currentChannel;
     this.adoptIdentity({
       deviceType: ctx.deviceType,
       model: ctx.model,

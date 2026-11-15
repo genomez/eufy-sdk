@@ -1762,6 +1762,7 @@ export class EufyMega extends EventEmitter {
         this.mediaProviderFor(sn),
         this.ff09SettingsReaderFor(sn, ctx),
         rawDpCodec,
+        () => this.currentDeviceChannel(sn, ctx),
       );
       this.readContexts.set(dev, ctx);
       this.boundParamIds.set(sn, new Set([...(this.boundParamIds.get(sn) ?? []), ...ctx.paramIds]));
@@ -2866,6 +2867,7 @@ export class EufyMega extends EventEmitter {
       this.mediaProviderFor(sn),
       this.ff09SettingsReaderFor(sn, ctx),
       rawDpCodec,
+      () => this.currentDeviceChannel(sn, ctx),
     );
     this.readContexts.set(dev, ctx);
     this.boundParamIds.set(sn, ctx.paramIds);
@@ -3557,6 +3559,7 @@ export class EufyMega extends EventEmitter {
             this.mediaProviderFor(cached.sn),
             this.ff09SettingsReaderFor(cached.sn, ctx),
             rawDpCodec,
+            () => this.currentDeviceChannel(cached.sn, ctx),
           );
           this.readContexts.set(dev, ctx);
         }
@@ -3746,6 +3749,7 @@ export class EufyMega extends EventEmitter {
         this.mediaProviderFor(sn),
         this.ff09SettingsReaderFor(sn, ctx),
         rawDpCodec,
+        () => this.currentDeviceChannel(sn, ctx),
       );
       this.boundParamIds.set(sn, ctx.paramIds);
       this.emit("deviceCapabilities", { deviceSn: sn, gained, capabilities: [...dev.capabilities] });
@@ -4463,7 +4467,8 @@ export class EufyMega extends EventEmitter {
    * so everything behind it is briefly offline. Verified on real hardware.
    */
   async reboot(sn: string): Promise<void> {
-    const device = this.registry.require(sn);
+    const device = this.registry.list().find((entry) => entry.sn === sn);
+    if (!device) throw new Error("reboot: device not known; reboot is not supported");
     if (isStation9000({ deviceType: cachedDeviceType(device), model: device.model })) {
       throw new Error("reboot: unsupported on T9000; no RTC reboot route is available");
     }
@@ -4518,6 +4523,25 @@ export class EufyMega extends EventEmitter {
     let writes = this.parameterWrites.get(sn);
     if (!writes) this.parameterWrites.set(sn, (writes = new ParameterWrites()));
     return writes;
+  }
+
+  /** Current attached-device channel from the cached roster; NaN withholds unresolved or changed topology. */
+  private currentDeviceChannel(sn: string, ctx: ReadContext): number {
+    const roster = this.registry.list();
+    const device = roster.find((entry) => entry.sn === sn);
+    if (!device) return NaN;
+    const stationSn = stationOf(device);
+    if (stationSn !== (ctx.stationSerial || sn)) return NaN;
+    if (stationSn === sn) return ctx.channel;
+    if (!roster.some((entry) => entry.sn === stationSn)) return NaN;
+    const station = this.parentStationContext(device);
+    if (
+      isStation9000({ deviceType: station.stationDeviceType, model: station.stationModel }) !==
+        isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
+      station.channelIsUnambiguous !== true
+    )
+      return NaN;
+    return (device.raw as { device_channel: number }).device_channel;
   }
 
   /** Parent family facts from the same cached station link used by command routing; no I/O. */
