@@ -1638,7 +1638,7 @@ export class EufyMega extends EventEmitter {
   /**
    * One on-demand, empty-body diagnostic query for an attached T9000 camera. Only command 6482
    * (APP_CMD_GET_SOLAR_PANEL_CONNECT_24H) is allowed; its wire and reply semantics remain unverified.
-   * Returns the decoded payload without interpreting or publishing it. Requires a cached, uniquely
+   * Returns the whole matching reply body (`{ data }`, any shape or code) without interpreting or publishing it. Requires a cached, uniquely
    * resolved camera channel, allows one pending diagnostic per station, and expires after 15 seconds.
    * No command retry, recording-probe cancellation, polling, or state update is performed.
    */
@@ -1663,10 +1663,15 @@ export class EufyMega extends EventEmitter {
     } catch (error) {
       return {
         ok: false,
-        error:
-          error instanceof Error && error.message === "RTC payload query timed out"
+        error: !(error instanceof Error)
+          ? "Diagnostic query failed"
+          : error.message === "RTC payload query timed out"
             ? "Diagnostic query timed out"
-            : "Diagnostic query failed",
+            : /^RTC payload query rejected: -?\d+$/.test(error.message)
+              ? error.message.replace("RTC payload query", "Diagnostic query")
+              : /idle station/.test(error.message)
+                ? "Diagnostic query refused: station busy"
+                : "Diagnostic query failed",
       };
     } finally {
       this.diagnosticQueries.delete(station.sn);

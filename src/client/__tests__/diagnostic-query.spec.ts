@@ -144,7 +144,7 @@ describe("on-demand diagnostic query", () => {
         // Opening the shared station session keeps its normal call retries for later commands.
         expect(f.createSession.mock.calls[0]?.[0]?.maxCallRetries).not.toBe(0);
         f.notify(raw, channel);
-        expect(await result).toEqual({ ok: true, reply: raw });
+        expect(await result).toEqual({ ok: true, reply: { data: { cmd: 6482, payload: raw } } });
         expect(f.emit).not.toHaveBeenCalled();
         expect(f.apply).not.toHaveBeenCalled();
         expect(f.preempt).not.toHaveBeenCalled();
@@ -169,6 +169,39 @@ describe("on-demand diagnostic query", () => {
     expect((await f.client.diagnosticQuery(CAMERA, 6482)).reply).toBe(payload);
   });
 
+  it.each([[1], [[0, 1]], ["on"], [null]])(
+    "returns a non-object reply payload %j instead of timing out",
+    async (payload) => {
+      const f = fixture();
+      try {
+        const result = f.client.diagnosticQuery(CAMERA, 6482);
+        await ready();
+        f.notify(payload);
+        expect(await result).toEqual({ ok: true, reply: { data: { cmd: 6482, payload } } });
+      } finally {
+        f.internals.rtc.close();
+      }
+    },
+  );
+
+  it("returns a reply carrying a nonzero code as data", async () => {
+    const f = fixture();
+    try {
+      const result = f.client.diagnosticQuery(CAMERA, 6482);
+      await ready();
+      const request = parsePortalHeader(f.packets.at(-1)!)!;
+      const body = Buffer.from(JSON.stringify({ cmd: 6482, code: -1 }));
+      f.session.emit(
+        "commandData",
+        Buffer.concat([buildPortalHeader(1351, body.length, 3, request.segment, 0), body]),
+        3,
+      );
+      expect(await result).toEqual({ ok: true, reply: { data: { cmd: 6482, code: -1 } } });
+    } finally {
+      f.internals.rtc.close();
+    }
+  });
+
   it("rejects a concurrent query to another camera on the same station", async () => {
     const f = fixture();
     f.devices.push({ ...f.devices[1]!, sn: "synthetic-second-camera", raw: { device_channel: 4 } });
@@ -185,7 +218,7 @@ describe("on-demand diagnostic query", () => {
       const next = f.client.diagnosticQuery(CAMERA, 6482);
       await ready();
       f.notify({ value: 8 });
-      expect(await next).toEqual({ ok: true, reply: { value: 8 } });
+      expect(await next).toEqual({ ok: true, reply: { data: { cmd: 6482, payload: { value: 8 } } } });
     } finally {
       f.internals.rtc.close();
     }
@@ -205,7 +238,7 @@ describe("on-demand diagnostic query", () => {
       const next = f.client.diagnosticQuery(CAMERA, 6482);
       await ready();
       f.notify({ fresh: true });
-      expect(await next).toEqual({ ok: true, reply: { fresh: true } });
+      expect(await next).toEqual({ ok: true, reply: { data: { cmd: 6482, payload: { fresh: true } } } });
       expect(f.packets).toHaveLength(2);
     } finally {
       f.internals.rtc.close();

@@ -4137,6 +4137,12 @@ export class RtcCommandRouter {
               )
                 return;
               const data = frame.data as { payload?: unknown; code?: number } | undefined;
+              if (opts.diagnostic) {
+                // A discovery read returns the whole matching reply body, whatever its shape or code.
+                cleanup();
+                resolve({ data: frame.data ?? null });
+                return;
+              }
               if (typeof data?.code === "number" && data.code !== 0)
                 return fail(new Error(`RTC payload query rejected: ${data.code}`));
               if (!data?.payload || typeof data.payload !== "object" || Array.isArray(data.payload)) return;
