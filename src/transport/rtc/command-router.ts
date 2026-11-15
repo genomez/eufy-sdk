@@ -3303,7 +3303,9 @@ export class RtcCommandRouter {
     signal?.throwIfAborted();
     let st = selected ?? this.sessions.get(sn);
     if (!st) {
-      st = this.createStationSession(sn, adminUserId, identity, false, undefined, singleAttempt);
+      // A diagnostic may open the shared station session; it keeps normal call retries for later
+      // commands. Only the diagnostic's own relay fallback is skipped below.
+      st = this.createStationSession(sn, adminUserId, identity);
       this.sessions.set(sn, st);
     }
     st.leases++;
@@ -3357,9 +3359,8 @@ export class RtcCommandRouter {
     identity: RtcIdentity,
     replacement = false,
     icePolicy = this.sessionIcePolicy(),
-    singleAttempt = false,
   ): StationSession {
-    const maxCallRetries = replacement || singleAttempt ? 0 : this.deps.maxCallRetries;
+    const maxCallRetries = replacement ? 0 : this.deps.maxCallRetries;
     if (
       maxCallRetries !== undefined &&
       (!Number.isSafeInteger(maxCallRetries) || maxCallRetries < 0 || maxCallRetries > 3)

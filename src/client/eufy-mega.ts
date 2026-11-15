@@ -4760,13 +4760,15 @@ export class EufyMega extends EventEmitter {
       homeBaseAttached: !!rec.parentSn && rec.parentSn !== sn,
       ...this.parentStationContext(dev),
       readParameter: (param) => {
-        const latestRevisions = this.deviceRevisions(sn);
-        const snapshot = this.parameterReadSnapshots.get(sn);
-        if (!snapshot || snapshot.namespace !== namespaceForCodec(resolved.codec)) return undefined;
+        // The live handle's raw state is authoritative and survives a disconnect()/re-login; the
+        // snapshot only answers when no live handle holds the param.
         const device = this.liveDevices.get(sn)?.deref();
         if (device && namespaceForCodec(device.codec) !== namespaceForCodec(resolved.codec)) return undefined;
         const live = device?.readRawParameter(param);
         if (live !== undefined) return live;
+        const latestRevisions = this.deviceRevisions(sn);
+        const snapshot = this.parameterReadSnapshots.get(sn);
+        if (!snapshot || snapshot.namespace !== namespaceForCodec(resolved.codec)) return undefined;
         if ((latestRevisions.get(param) ?? 0) !== (snapshot.revisions.get(param) ?? 0))
           return this.registry.knownParam(sn, param);
         return snapshot.params[param];

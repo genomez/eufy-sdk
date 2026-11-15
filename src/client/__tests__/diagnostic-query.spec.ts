@@ -141,7 +141,8 @@ describe("on-demand diagnostic query", () => {
           mValue3: 0,
           payload: {},
         });
-        expect(f.createSession.mock.calls[0]?.[0]).toMatchObject({ maxCallRetries: 0 });
+        // Opening the shared station session keeps its normal call retries for later commands.
+        expect(f.createSession.mock.calls[0]?.[0]?.maxCallRetries).not.toBe(0);
         f.notify(raw, channel);
         expect(await result).toEqual({ ok: true, reply: raw });
         expect(f.emit).not.toHaveBeenCalled();

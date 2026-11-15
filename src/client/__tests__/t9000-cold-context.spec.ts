@@ -105,6 +105,25 @@ describe("held context lifecycle regressions", () => {
     expect(f.sent).toEqual([]);
   });
 
+  it("keeps serving the live handle's raw state to composite writes after disconnect", async () => {
+    // The bridge watchdog calls disconnect() and logs in again; snapshots are cleared, but the
+    // held handle still owns the current values and writes must keep composing on them.
+    const f = fixture();
+    const device = await f.app.getDevice(f.camera.sn);
+    const internal = f.app as unknown as { readContexts: WeakMap<Device, CommandContext> };
+    await f.app.disconnect();
+    expect(internal.readContexts.get(device)!.readParameter!(1422)).toBe(params[1422]);
+    await device.light!()!.setMotionLightDuration!(45);
+    expect(f.sent.at(-1)).toEqual({
+      kind: "set-payload",
+      cmd: 1422,
+      payload: { ...motion, time: 45 },
+      channel: 2,
+      mValue3: 0,
+      form: undefined,
+    });
+  });
+
   it("returns undefined to old readers after the current device changes namespace", async () => {
     const f = fixture();
     const older = await f.app.getDevice(f.camera.sn);
