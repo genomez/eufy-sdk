@@ -12,6 +12,7 @@ import type { CusPushAlarmType } from "../push-events.js";
 import type { Capability, CloudRecord, Codec, PropertyChange, PropertySpec } from "../types.js";
 import {
   bindMembers,
+  numericRange,
   commandRoutable,
   writeRoutable,
   hasRequiredCapabilities,
@@ -918,6 +919,34 @@ export function buildActions(caps: readonly Capability[], deps: MemberDeps): Par
     out[camelCase(m.capability)] = acts;
   }
   return out as Partial<DeviceActionMap>;
+}
+
+/** Installed write-only value schemas, derived without invoking bound methods or getters. @internal */
+export function describeWriteOnlySettings(bound: Partial<DeviceActionMap>, ctx: AvailabilityContext): PropertySpec[] {
+  const objects = bound as Record<string, unknown>;
+  return MODULES.flatMap((module) => {
+    const object = objects[camelCase(module.capability)];
+    if (!object || typeof object !== "object") return [];
+    const descriptors = Object.getOwnPropertyDescriptors(object);
+    return Object.entries(module.members ?? {}).flatMap(([name, member]) => {
+      if (!("type" in member) || !member.writeOnly || member.param === undefined) return [];
+      const setter = member.writeAs ?? `set${name[0].toUpperCase()}${name.slice(1)}`;
+      if (typeof descriptors[setter]?.value !== "function") return [];
+      return [
+        {
+          name: member.property ?? name,
+          paramType: member.param,
+          type: member.type,
+          kind: member.kind,
+          unit: member.unit,
+          ...numericRange(member, ctx),
+          writable: true,
+          provenance: member.provenance,
+          description: member.description,
+        },
+      ];
+    });
+  });
 }
 
 /**

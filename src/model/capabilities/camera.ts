@@ -750,7 +750,8 @@ export const CAMERA_MEMBERS = {
     param: CAMERA_CMD.RECORDING_QUALITY_SET,
     writeAvailable: (ctx) =>
       !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
-      captureConfig(ctx.readParameter?.(CAMERA_CMD.RECORDING_QUALITY_SET)) !== undefined,
+      (!hasCapability(ctx, "doorbell") &&
+        captureConfig(ctx.readParameter?.(CAMERA_CMD.RECORDING_QUALITY_SET)) !== undefined),
     type: "string",
     provenance: "verified",
     decode: (raw, _codec, ctx) =>

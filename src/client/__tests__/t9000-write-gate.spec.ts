@@ -43,7 +43,7 @@ describe("setter admission after device routing", () => {
     expect(mergeProperties(["light"], ctx).find((p) => p.name === "light")?.writable).toBe(false);
     expect(buildCommand("light", true, ctx)).toBeUndefined();
   });
-  it("refuses binary string params while retaining 1350 dingdong ringtone writes", () => {
+  it("refuses binary string params and accessory ringtone controls on T9000", () => {
     const members = {
       quality: {
         description: "Fixture scalar",
@@ -74,7 +74,7 @@ describe("setter admission after device routing", () => {
         capabilities: new Set(["doorbell"]),
         paramIds: new Set([1718]),
       }),
-    ).toMatchObject({ kind: "set-payload", cmd: 1718, mValue3: 0, payload: { dingdong_ringtone: 0 } });
+    ).toBeUndefined();
   });
   it("withholds value-dependent setters if either direction cannot route", () => {
     const members = {

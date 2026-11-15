@@ -1,5 +1,5 @@
 import { asBool } from "../../core/util.js";
-import { isHomeBase, HOMEBASE_TYPES } from "../device-family.js";
+import { isHomeBase, isStation9000, HOMEBASE_TYPES } from "../device-family.js";
 import { setScalar, setPayload, isCameraCodec, hasCapability } from "./access.js";
 import { propertiesOf, type Members, type Surface } from "./members.js";
 import type { AvailabilityContext, CapabilityModule, CommandContext } from "./types.js";
@@ -169,7 +169,8 @@ export const AUDIO_MEMBERS = {
     min: 0,
     max: 100,
     description: "HomeBase voice-prompt volume 0..100 (1292 APP_CMD_SET_PROMPT_VOLUME). Verified audible on a T8030.",
-    write: (v, ctx) => setPayload(AUDIO_CMD.HUB_PROMPT_VOLUME, { value: Number(v) }, ctx),
+    write: (v, ctx) =>
+      setPayload(AUDIO_CMD.HUB_PROMPT_VOLUME, { value: Number(v) }, ctx, isStation9000(ctx) ? 0 : undefined),
   },
 } as const satisfies Members;
 

@@ -87,3 +87,26 @@ Package metadata: `package.json` and `package-lock.json` now identify experiment
 - `npm run build`: passed.
 - `npm run check:esm`: passed, 374 exports.
 - All five repository architecture/documentation guards passed. Changed files passed formatting and whitespace checks. Guard scripts ran with the installed Git Bash on PATH; the default Windows bash route requires an unavailable WSL distribution.
+
+## Reviewed control applicability
+
+T9000 non-doorbell cameras no longer advertise loitering detection. Doorbells retain it.
+Accessory chime ringtone selection is withheld on T9000; other stations retain support.
+Doorbells attached to T9000 have no recording-quality setter for 2731; their video-quality
+control remains on 1705. Light/1400 reads remain available, but T9000 setters are installed
+only for the supported JSON-wire families. Int-string and unknown-wire families have no setter.
+No reboot route for 1034 is established on RTC.
+
+`Device.writeOnlySettings` projects only installed, declared write-only value setters from
+bound capability descriptors. It never invokes a getter or setter. Reported ringtone volume
+1708 retains its read and has a separately owned audio setter. Prompt volume 1292 on T9000
+uses 1350 with `{value}` and explicit `mValue3: 0`; it has no confirmed cloud readback.
+
+Floodlight motion-light duration uses the metadata envelope 30–900 seconds with the existing
+integer step. The upstream declaration `DeviceFloodlightLightSettingsMotionTriggeredTimerT8425Property`
+in eufy-security-client `src/http/types.ts` at revision
+`4faba498a9ebd3889fdf2b9aabaaf97e169e5b6e` inherits named values 30, 60, 180, 300 and 900,
+and is assigned to both T8425 and T8426. This establishes metadata bounds, not acceptance of
+every intermediate second. The audited reported duration, 180 seconds, is within those bounds.
+No model-specific clip or interval domain was added for T8425, T8426 or T8416: their applicable
+upstream entries do not establish it, and unrelated floodlight/battery defaults are insufficient.

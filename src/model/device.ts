@@ -46,6 +46,7 @@ import {
   scalarPropertyValue,
   accessorNamesFor,
   describeCapabilities,
+  describeWriteOnlySettings,
   claimedParams,
   writeAvailability,
   mergeProperties,
@@ -745,6 +746,11 @@ export class Device {
   /** Scalar schemas derived from the typed member reads; unexposed parameters remain explicitly marked. */
   getPropertySpecs(): readonly PropertySpec[] {
     return this.properties.map((spec) => scalarPropertySpec(this.capabilities, spec, this.propertyReadContext));
+  }
+
+  /** Installed write-only value controls, without executing setters or reads. */
+  get writeOnlySettings(): readonly PropertySpec[] {
+    return describeWriteOnlySettings(this.actionMap, this.propertyReadContext);
   }
 
   /** A typed cached scalar. Does not schedule a refresh or expose unknown parameters. */

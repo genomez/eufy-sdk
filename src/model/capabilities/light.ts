@@ -352,7 +352,8 @@ export const LIGHT_MEMBERS = {
     decodedKind: "seconds",
     provenance: "verified",
     available: rtcFloodlight,
-    min: 1,
+    min: 30,
+    max: 900,
     decode: (raw) => lightConfigNumber(raw, "time"),
     description: "Motion-activated spotlight duration in seconds.",
     write: (v, ctx) => lightConfigCommand(1422, { time: Number(v) }, ctx),
@@ -425,6 +426,9 @@ export const LIGHT_MEMBERS = {
   isOn: {
     param: LIGHT_CMD.FLOODLIGHT_SWITCH,
     property: "light",
+    writeAvailable: (ctx) =>
+      !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
+      LIGHT_SWITCH_JSON_TYPES.has(ctx.deviceType ?? -1),
     type: "bool",
     kind: "boolean",
     coerce: decodeLightSwitch,

@@ -1,4 +1,5 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-14. */
+import { isStation9000 } from "../device-family.js";
 import { asBool } from "../../core/util.js";
 import { CusPushEvent, DoorbellPushEvent, HB3PairedDevicePushEvent, IndoorPushEvent } from "../push-events.js";
 import { describeDevice, setJson, setJsonRaw, setPayload, setScalar } from "./access.js";
@@ -700,6 +701,9 @@ export const MOTION_MEMBERS = {
    * JSON object OR a bare scalar — a plain bool coercion reports `false` for the object form.
    */
   loiteringDetection: {
+    available: (ctx: AvailabilityContext) =>
+      !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
+      ctx.capabilities?.has("doorbell") === true,
     param: MOTION_CMD.LOITERING_DETECTION,
     type: "bool",
     kind: "boolean",

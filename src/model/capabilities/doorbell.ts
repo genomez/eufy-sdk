@@ -4,7 +4,7 @@ import { asBool, coerceEnumValue, enumLabels } from "../../core/util.js";
 import { DoorbellPushEvent } from "../push-events.js";
 import { setPayload, setScalar } from "./access.js";
 import { method, propertiesOf, provided, type Members, type Surface } from "./members.js";
-import type { CapabilityModule, InboundSignal } from "./types.js";
+import type { AvailabilityContext, CapabilityModule, InboundSignal } from "./types.js";
 import type { MediaProvider } from "../../core/contracts.js";
 
 /** Wait for actual video delivery, then retain the active stream for the required 2.5-second wake window. */
@@ -347,6 +347,8 @@ export const DOORBELL_MEMBERS = {
    * anything outside {@link DoorbellRingtone} is refused.
    */
   dingdongRingtone: {
+    available: (ctx: AvailabilityContext) =>
+      !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }),
     param: DOORBELL_CMD.DINGDONG_RINGTONE,
     type: "number",
     kind: "enum",
