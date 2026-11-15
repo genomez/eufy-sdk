@@ -125,7 +125,7 @@ function coerce(
   raw: string | number | boolean,
   invert = false,
   logger: Logger = noopLogger,
-): boolean | number | string {
+): boolean | number | string | undefined {
   // A custom decode (e.g. a bitfield the app reinterprets) fully owns the value — no type-coerce/invert.
   if (spec.decode) return spec.decode(raw);
   // A structured payload is stored verbatim and read by the capability's getter, so its declared type
@@ -364,6 +364,8 @@ export class Device {
    * different wire ids across device families still resolves to one named value.
    */
   private specByParam!: ReadonlyMap<number, { spec: PropertySpec; invert: boolean }>;
+  /** Independent scalar interpretations of the same primary parameter, owned by one capability. */
+  private projectionsByParam!: ReadonlyMap<number, readonly PropertySpec[]>;
   /**
    * Params a resolved capability declares that this device's schema does not carry — withheld by a
    * member's gate, so not named from the param dictionary either. See {@link Device.applyParams}.
@@ -461,6 +463,14 @@ export class Device {
         if (!byParam.has(a.paramType)) byParam.set(a.paramType, { spec: p, invert: a.invert ?? false });
     }
     this.specByParam = byParam;
+    const projections = new Map<number, PropertySpec[]>();
+    for (const spec of resolved.properties) {
+      if (byParam.get(spec.paramType)?.spec.paramType !== spec.paramType) continue;
+      const group = projections.get(spec.paramType) ?? [];
+      group.push(spec);
+      projections.set(spec.paramType, group);
+    }
+    this.projectionsByParam = projections;
     this.withheld = new Set(
       [...claimedParams(resolved.capabilities, this.stationContext)].filter((pt) => !byParam.has(pt)),
     );
@@ -552,7 +562,10 @@ export class Device {
     };
     this.reresolve({});
     for (const [name, stored] of this.state) {
-      const resolvedName = this.specByParam.get(stored.paramType)?.spec.name;
+      if (this.specByName.has(name)) continue;
+      const resolvedName =
+        this.specByParam.get(stored.paramType)?.spec.name ??
+        (this.withheld.has(stored.paramType) ? `${UNKNOWN_PARAM_PREFIX}${stored.paramType}` : undefined);
       if (!resolvedName || name === resolvedName) continue;
       this.applyParams(
         {
@@ -1199,22 +1212,22 @@ export class Device {
       // known ids in this namespace) → `unknown_<pt>` passthrough (never dropped). The dict def is
       // always consulted (even when a capability spec exists) because `encoding` lives there.
       const hit = this.specByParam.get(pt);
-      const spec = hit?.spec;
       const def = this.withheld.has(pt) ? undefined : paramDef(this.namespace, pt);
-      const name = spec ? spec.name : def ? def.name : `${UNKNOWN_PARAM_PREFIX}${pt}`;
-      const value: ParamValue = def?.encoding
-        ? decodeEncoded(rawVal, def.encoding) // base64+json / json → structured object
-        : spec
-          ? coerce(spec, rawVal, hit!.invert, this.logger)
-          : def
-            ? coerceByType(def.type, rawVal, def.name, this.logger)
-            : String(rawVal);
-      const prev = this.state.get(name);
-      // Compare structurally (order-insensitive) so a decoded object whose keys come back reordered
-      // doesn't read as "changed" and flap a downstream update — see `structuralEqual`.
-      const changedVal = prev === undefined || !structuralEqual(prev.value, value);
-      this.state.set(name, { name, paramType: pt, value, ts });
-      if (changedVal) changed.push(name);
+      for (const spec of this.projectionsByParam.get(pt) ?? [hit?.spec]) {
+        const name = spec ? spec.name : def ? def.name : `${UNKNOWN_PARAM_PREFIX}${pt}`;
+        const value: ParamValue | undefined = def?.encoding
+          ? decodeEncoded(rawVal, def.encoding)
+          : spec
+            ? coerce(spec, rawVal, spec === hit?.spec ? hit.invert : spec.invert, this.logger)
+            : def
+              ? coerceByType(def.type, rawVal, def.name, this.logger)
+              : String(rawVal);
+        const prev = this.state.get(name);
+        const changedVal = prev === undefined || !structuralEqual(prev.value, value);
+        if (value === undefined) this.state.delete(name);
+        else this.state.set(name, { name, paramType: pt, value, ts });
+        if (value === undefined ? prev !== undefined : changedVal) changed.push(name);
+      }
     }
     if (this.binding && !structuralEqual(writableBefore, writeAvailability(this.capabilities, this.binding.ctx)))
       this.rebuildBinding(true);

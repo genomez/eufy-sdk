@@ -423,6 +423,8 @@ export interface ActionArgSpec {
  * wire" into "a present description means nothing".
  */
 export interface ActionSpec {
+  /** The setting accepts writes but has no reported effective value. */
+  writeOnly?: true;
   form: "momentary" | "stateful";
   /** For a stateful action, the read accessor on the same capability whose value it changes. */
   reflects?: string;

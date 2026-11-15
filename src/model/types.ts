@@ -231,8 +231,9 @@ export interface PropertySpec {
    * property value. When present it REPLACES the default type-coercion (and `invert`). Example: the
    * battery `charging` flag is derived from the reported charge status, matching the app's
    * own Hermes decode — see `capabilities/battery.ts`.
+   * Returning `undefined` withholds malformed data and clears a previously stored value.
    */
-  decode?: (raw: string | number | boolean) => boolean | number | string;
+  decode?: (raw: string | number | boolean) => boolean | number | string | undefined;
   /**
    * This param carries a STRUCTURED PAYLOAD rather than a scalar — a base64 protobuf that the
    * capability's own getter reads a field out of, with the injected codec in scope.
@@ -250,6 +251,8 @@ export interface PropertySpec {
   raw?: true;
   /** The stored parameter has no confirmed typed read on its capability. */
   unexposed?: true;
+  /** A reviewed writable setting whose effective value is not reported. */
+  writeOnly?: true;
   /**
    * Extra wire param ids that ALSO carry this property on some device families, with their own
    * polarity. The device's own `paramType` wins; otherwise the first alias the device reports wins.

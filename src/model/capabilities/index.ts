@@ -19,6 +19,7 @@ import {
   installs,
   memberWrite,
   propertiesOf,
+  isWriteOnly,
   readMemberValue,
   scalarSpec,
   type ValueMember,
@@ -929,7 +930,7 @@ export function describeWriteOnlySettings(bound: Partial<DeviceActionMap>, ctx: 
     if (!object || typeof object !== "object") return [];
     const descriptors = Object.getOwnPropertyDescriptors(object);
     return Object.entries(module.members ?? {}).flatMap(([name, member]) => {
-      if (!("type" in member) || !member.writeOnly || member.param === undefined) return [];
+      if (!("type" in member) || !isWriteOnly(member, ctx) || member.param === undefined) return [];
       if (member.describeWriteOnly?.(ctx) !== true) return [];
       const setter = member.writeAs ?? `set${name[0].toUpperCase()}${name.slice(1)}`;
       if (typeof descriptors[setter]?.value !== "function") return [];
@@ -942,6 +943,7 @@ export function describeWriteOnlySettings(bound: Partial<DeviceActionMap>, ctx: 
           unit: member.unit,
           ...numericRange(member, ctx),
           writable: true,
+          writeOnly: true,
           provenance: member.provenance,
           description: member.description,
         },

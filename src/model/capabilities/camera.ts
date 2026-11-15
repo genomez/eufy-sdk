@@ -605,18 +605,24 @@ export const CAMERA_MEMBERS = {
   },
   /**
    * A 180° rotation for a ceiling or upside-down mount, not a mirror — the app's own constant calls it
-   * `INDOOR_ROTATE_IMAGE` but it is not indoor-only. `apk` provenance: the wire is read out of the app
-   * parser and the write has not been driven on hardware, so treat a silent no-op as possible and
-   * confirm by re-reading rather than by trusting the dispatch.
+   * `INDOOR_ROTATE_IMAGE` but it is not indoor-only. A T8171 on a T9000 accepts the write but never
+   * reports the effective rotation, so that context has no readback.
    */
   imageFlipped: {
     param: CAMERA_CMD.ROTATE_IMAGE,
     type: "bool",
     kind: "boolean",
     provenance: "apk",
+    writeOnlyFor: (ctx) =>
+      ctx.model?.toUpperCase().startsWith("T8171") === true &&
+      isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }),
+    describeWriteOnly: (ctx) =>
+      ctx.model?.toUpperCase().startsWith("T8171") === true &&
+      isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }),
     description:
       "Rotate the image 180° (ROTATE_IMAGE 1207): false = normal, true = flipped. " +
-      "For ceiling/upside-down mounts. Write is a direct param; wire from the app parser (unverified live).",
+      "For ceiling/upside-down mounts. Direct-param write verified on T8171 with T9000; " +
+      "that context does not report the effective rotation. Other models retain their reported value.",
     write: (v, ctx) => setScalar(CAMERA_CMD.ROTATE_IMAGE, asBool(v) ? 1 : 0, ctx, "auto"),
   },
   /**

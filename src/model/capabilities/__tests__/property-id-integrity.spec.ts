@@ -104,7 +104,8 @@ describe("property id integrity (cross-module)", () => {
 
   it("no param is owned by two capabilities in the same product line (one-owner rule)", () => {
     // key = `${line}:${paramType}`; a real device reports one id, so two same-line capabilities
-    // reading it means one is wrong. Only same-meaning shared reads are exempt.
+    // reading it means one is wrong. One capability may decode several scalar facts from one report.
+    // Only same-meaning shared reads are exempt across capabilities.
     const owners = new Map<string, string[]>();
     for (const [cap, m] of Object.entries(CAPABILITY_MODULES)) {
       const line = (m as Mod).line ?? "security";
@@ -114,7 +115,7 @@ describe("property id integrity (cross-module)", () => {
       }
     }
     const collisions = [...owners.entries()]
-      .filter(([, v]) => v.length > 1)
+      .filter(([, v]) => new Set(v.map((owner) => owner.split(".")[0])).size > 1)
       .filter(([key]) => {
         const id = Number(key.split(":")[1]);
         return !SHARED_READS.has(id);
@@ -127,9 +128,8 @@ describe("property id integrity (cross-module)", () => {
     // The counterpart to the one-owner rule above, and the reason that rule needs no exception: several
     // members reading different fields of ONE payload are not two capabilities disagreeing about an id.
     //
-    // A member with NO param of its own must publish no spec for the borrowed one — `Device` keys stored
-    // params by id and keeps the first spec that claims one, so a second spec would leave that getter
-    // reading a name nothing is ever stored under, `undefined` forever and silently. `propertiesOf`
+    // A member with NO param of its own publishes no spec for the borrowed one: it decodes a field of
+    // the owner's stored payload, rather than independently coercing the raw report. `propertiesOf`
     // enforces that structurally by skipping any paramless member.
     //
     // A member WITH a param is a different case and is allowed one: it keeps its own wire and its own

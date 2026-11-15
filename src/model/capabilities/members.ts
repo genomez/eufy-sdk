@@ -217,6 +217,8 @@ export interface ValueMember {
    * write needs. Camera privacy is one of these.
    */
   writeOnly?: true;
+  /** Whether this device accepts the setting without reporting its effective value. */
+  writeOnlyFor?: (ctx: AvailabilityContext) => boolean;
   /** Whether an installed write-only setting has reviewed discovery metadata. @internal */
   describeWriteOnly?: (ctx: AvailabilityContext) => boolean;
   /**
@@ -236,8 +238,9 @@ export interface ValueMember {
    * applied and REPLACES the default type coercion, so the stored property already holds the corrected
    * value and every reader sees it. `decode` runs per read, inside the getter, where the injected codec
    * is in scope — which is the only way to reach a field inside a payload.
+   * Returning `undefined` withholds malformed data and clears a previously stored value.
    */
-  coerce?: (raw: string | number | boolean) => boolean | number | string;
+  coerce?: (raw: string | number | boolean) => boolean | number | string | undefined;
   /**
    * Derive the getter's value from the stored one, for a param delivered as a payload rather than a
    * scalar. Its return type wins over {@link type} on the surface, since it IS the value a caller gets —
@@ -267,10 +270,9 @@ export interface ValueMember {
    *
    * **Two shapes, by whether the member also declares a `param` of its own.**
    *
-   * *Derived only* (no `param`): the member contributes NO {@link PropertySpec}. The schema describes
-   * what a device REPORTS and the device reports one DP, so a second spec for that id would give
-   * `Device` two names for one param — and it stores under only the first, leaving the extra getters
-   * answering `undefined` forever. That is exactly the failure the evidence gate exists to prevent.
+   * *Derived only* (no `param`): the member contributes NO {@link PropertySpec}. Its decoder reads the
+   * owner's stored payload, rather than independently interpreting the raw wire. Independent scalar
+   * interpretations of one report instead declare that parameter and their own {@link coerce}.
    *
    * *Second source* (with a `param`): the member keeps its own wire and its own spec, and reaches into
    * the owner's payload only on a device that did not report that wire. This is what lets ONE property
@@ -637,7 +639,7 @@ export function resolvedEnum(
  */
 export function propertiesOf(members: Members, ctx?: AvailabilityContext): PropertySpec[] {
   return Object.entries(members).flatMap(([name, m]) => {
-    if (!("type" in m) || m.param === undefined || m.writeOnly) return [];
+    if (!("type" in m) || m.param === undefined || isWriteOnly(m, ctx)) return [];
     if (ctx && m.available && !m.available(ctx)) return [];
     const primaryAvailable = !ctx || !m.readAvailable || m.readAvailable(ctx);
     const aliases = m.readAliases?.filter((alias) => !ctx || !alias.available || alias.available(ctx));
@@ -670,6 +672,11 @@ export function propertiesOf(members: Members, ctx?: AvailabilityContext): Prope
       },
     ];
   });
+}
+
+/** Resolve static and device-specific write-only declarations consistently. @internal */
+export function isWriteOnly(m: ValueMember, ctx?: AvailabilityContext): boolean {
+  return m.writeOnly === true || (ctx !== undefined && m.writeOnlyFor?.(ctx) === true);
 }
 
 /** Resolve a member's numeric domain without widening its static write bounds. @internal */
@@ -823,7 +830,8 @@ function rejection(name: string, m: ValueMember, value: unknown): string {
  * with, which is what makes a stated `values` a NARROWING of the read rather than an unrelated second list.
  */
 function describeWrite(name: string, m: ValueMember, reported: boolean, ctx: AvailabilityContext): ActionSpec {
-  const stateful = !m.writeOnly && reported;
+  const writeOnly = isWriteOnly(m, ctx);
+  const stateful = !writeOnly && reported;
   const { values, dynamic } = resolvedEnum(m, ctx);
   const derived: ActionArgSpec = {
     name,
@@ -836,6 +844,7 @@ function describeWrite(name: string, m: ValueMember, reported: boolean, ctx: Ava
         : {}),
   };
   return {
+    ...(writeOnly ? { writeOnly: true as const } : {}),
     form: stateful ? "stateful" : "momentary",
     reflects: stateful ? name : undefined,
     args: m.args ? m.args.map((a, i) => (i === 0 ? { ...derived, ...a } : a)) : [derived],
@@ -1030,14 +1039,14 @@ export function bindMembers<M extends Members>(members: M, deps: MemberDeps): Su
     // Either wire is evidence: the member's own param where it has one, or the owner's payload that
     // carries the same value on the other device family.
     const reported = available && (reads(m, ctx) || (from !== undefined && ctx.paramIds.has(from.param)));
-    if (reported && !m.writeOnly && !m.unexposed) {
+    if (reported && !isWriteOnly(m, ctx) && !m.unexposed) {
       // The member's own wire wins; the owner's payload is the fallback for a device that does not
       // speak it. One `decode` sees whichever arrived and discriminates on the value's shape.
       const get = () => readMemberValue(name, m, members, read, ctx, rawDp);
       Object.defineProperty(out, name, { get, enumerable: true, configurable: true });
     }
     if (!m.write || m.unverified || !installs(m, ctx) || !writeRoutable(m, ctx)) continue;
-    if (m.writeOnly) unobservable.push(name);
+    if (isWriteOnly(m, ctx)) unobservable.push(name);
     else if (m.readReflectsWrite && !m.readReflectsWrite(ctx)) unreflected.push(name);
     const setter = m.writeAs ?? `set${name[0].toUpperCase()}${name.slice(1)}`;
     out[setter] = describedAction(describeWrite(name, m, reported, ctx), (value: boolean | number | string) => {
@@ -1113,7 +1122,7 @@ export function readMemberValue(
   ctx: AvailabilityContext,
   rawDp?: RawDpCodec,
 ): boolean | number | string | undefined {
-  if (m.unexposed || m.writeOnly || (m.available && !m.available(ctx))) return undefined;
+  if (m.unexposed || isWriteOnly(m, ctx) || (m.available && !m.available(ctx))) return undefined;
   const prop = m.property ?? name;
   const borrowed = borrowedBy(m, members)?.property;
   const raw = read(prop)?.value ?? (borrowed === undefined ? undefined : read(borrowed)?.value);

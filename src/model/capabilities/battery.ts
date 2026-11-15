@@ -19,7 +19,7 @@ export const BATTERY_PARAM = {
   /**
    * Battery/charge **status bitfield** (app `BATTERY_STATUS`). The app decodes it, not shown raw:
    * `charging = value ∉ {0,2}`; solar-panel-connected when `value ∈ {4,5,12,20}`. Drives the battery
-   * `charging` property.
+   * `charging` and `solarPanelConnected` properties.
    */
   BATTERY_STATUS: 2111,
   /** Battery temperature °C (app `GET_BATTERY_TEMP`). */
@@ -301,6 +301,22 @@ export const BATTERY_MEMBERS = cellGated({
       "Charging in progress — derived from BATTERY_STATUS (2111) as `value ∉ {0,2}`, matching the app's own " +
       "decode. 0/2 = not charging; a solar/USB charge (incl. a built-in solar panel, which reads 4) is non-zero.",
   },
+  /** The app's solar connection classification of the reported battery status, independently of charging. */
+  solarPanelConnected: {
+    available: (ctx: AvailabilityContext) => ctx.paramIds?.has(BATTERY_PARAM.BATTERY_STATUS) === true,
+    param: BATTERY_PARAM.BATTERY_STATUS,
+    type: "bool",
+    kind: "boolean",
+    provenance: "apk",
+    coerce: (v) => {
+      if (typeof v !== "number" && (typeof v !== "string" || v.trim() === "")) return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? [4, 5, 12, 20].includes(n) : undefined;
+    },
+    description:
+      "Solar panel connected — derived from reported BATTERY_STATUS (2111): true for 4, 5, 12 or 20, " +
+      "false for other finite values. Unavailable when the status is absent or malformed.",
+  },
   /**
    * 1293 is the READABLE indicator (6445 is write-only/cloud-hidden). Verified live on a T8124R via an
    * app-toggle before/after diff: 0 = Battery, 1 = External Solar Panel. Values beyond 0/1 (some models
@@ -483,16 +499,19 @@ export const BATTERY_MEMBERS = cellGated({
     description: "Solar-panel light/charge intensity (1309 APP_CMD_SOLAR_INTENSITY); 0 = no solar input.",
   },
   /**
-   * A rolling 24-hour verdict on whether the panel contributed anything — so it stays true through a
-   * night, and is the right read for "is the panel actually working", where `solarIntensity` only says
-   * what it is doing this instant. `apk` provenance; the id is the app's own, not a captured toggle.
+   * The app names 6482 as a rolling 24-hour solar report, but the HomeBase does not report it and
+   * rejects queries. Retained only as an unexposed schema entry; current solar connection is decoded
+   * from battery status by `solarPanelConnected`.
    */
   solarConnected24h: {
     param: BATTERY_PARAM.SOLAR_CONNECT_24H,
     type: "bool",
     kind: "boolean",
     provenance: "apk",
-    description: "Whether a solar panel supplied power in the last 24h (6482 APP_CMD_GET_SOLAR_PANEL_CONNECT_24H).",
+    unexposed: true,
+    description:
+      "Unexposed APP_CMD_GET_SOLAR_PANEL_CONNECT_24H (6482): not reported by HomeBase, which rejects queries. " +
+      "Use solarPanelConnected for the battery-status-derived connection state.",
   },
   /**
    * Reported, so it stays in the schema and answers through `getProperty` — but given no typed getter:

@@ -65,6 +65,7 @@ describe("battery capability module", () => {
     expect(BATTERY.properties.map((p) => p.name)).toEqual([
       "battery",
       "charging",
+      "solarPanelConnected",
       "powerSource",
       "workingMode",
       "recordDuration",
@@ -158,7 +159,7 @@ describe("battery capability module", () => {
     // starts installing shows up here even if nobody thought to name it.
     expect(bound("T8410P00")).toEqual(["setWorkingMode", "workingMode"]);
     // And the same context on a real battery cam binds the cell reads beside them.
-    for (const name of ["level", "charging", "temperature", "health", "solarIntensity", "solarConnected24h"]) {
+    for (const name of ["level", "charging", "solarPanelConnected", "temperature", "health", "solarIntensity"]) {
       expect(bound("T8114P00"), `a battery camera lost ${name}`).toContain(name);
     }
   });
@@ -418,6 +419,7 @@ describe("battery capability module", () => {
     expect(Object.keys(own).filter((k) => own[k].get)).toEqual([
       "level",
       "charging",
+      "solarPanelConnected",
       "powerSource",
       "workingMode",
       "recordDuration",
@@ -426,7 +428,6 @@ describe("battery capability module", () => {
       "temperature",
       "health",
       "solarIntensity",
-      "solarConnected24h",
     ]);
     await acts.setPowerSource!(PowerSource.ExternalSolarPanel);
     await acts.setWorkingMode!(WorkingMode.OptimalBatteryLife); // no ctx.model → DEFAULT map → 0
@@ -465,6 +466,7 @@ declare const bat: BatteryActions;
 // A getter is optional (evidence-gated) and narrowed to what the member declares it is stored as.
 const _level: Exact<typeof bat.level, number | undefined> = true;
 const _charging: Exact<typeof bat.charging, boolean | undefined> = true;
+const _solarPanelConnected: Exact<typeof bat.solarPanelConnected, boolean | undefined> = true;
 const _recordAutoStop: Exact<typeof bat.recordAutoStop, boolean | undefined> = true;
 
 // `accepts` widens the SETTER past the getter: a mode/source NAME as well as the index that is stored.
@@ -479,6 +481,11 @@ const _setWorkingOptional: Exact<undefined extends typeof bat.setWorkingMode ? t
 // Read-only members get no setter.
 const _noSetLevel: Exact<"setLevel" extends keyof BatteryActions ? true : false, false> = true;
 const _noSetCharging: Exact<"setCharging" extends keyof BatteryActions ? true : false, false> = true;
+const _noSetSolarPanelConnected: Exact<
+  "setSolarPanelConnected" extends keyof BatteryActions ? true : false,
+  false
+> = true;
+const _noSolarConnected24h: Exact<"solarConnected24h" extends keyof BatteryActions ? true : false, false> = true;
 
 // Reported but unexposed: in the schema, reachable via getProperty, NOT on the typed surface. 1103 is
 // pinned here by BOTH names — a getter over it must not reappear under either.
@@ -489,6 +496,7 @@ const _noBatteryLow: Exact<"batteryLow" extends keyof BatteryActions ? true : fa
 export const _surfaceAssertions = [
   _level,
   _charging,
+  _solarPanelConnected,
   _recordAutoStop,
   _workingModeRead,
   _workingModeWrite,
@@ -497,6 +505,8 @@ export const _surfaceAssertions = [
   _setWorkingOptional,
   _noSetLevel,
   _noSetCharging,
+  _noSetSolarPanelConnected,
+  _noSolarConnected24h,
   _noCameraInfo,
   _noPowerStats,
   _noBatteryLow,
