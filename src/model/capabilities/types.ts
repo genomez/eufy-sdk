@@ -224,7 +224,7 @@ export interface DecodedState {
  * the manifest path and the command path.
  */
 export interface AvailabilityContext {
-  /** Latest observed parameter, without ACK-based composition state. */
+  /** Latest raw reported parameter, before property coercion and without ACK-based composition state. */
   readParameter?: (param: number) => unknown;
   /** Kinds refused by the selected primary transport; absent for unrestricted P2P. */
   refusedCommandKinds?: ReadonlySet<Command["kind"]>;

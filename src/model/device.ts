@@ -364,6 +364,8 @@ export class Device {
   private deviceName?: string;
   /** Live property values, keyed by property name (or `unknown_<pt>`). */
   private readonly state = new Map<string, PropertyValue>();
+  /** Uncoerced reports by parameter namespace, independent of the named property cache. */
+  private readonly rawParameters = new Map<ParamNamespace, Map<number, string | number | boolean>>();
   /**
    * Bound action objects per capability the device HAS, keyed by camelCased capability id
    * (`light`, `ptz`, `camera`). Empty until {@link bindActions} runs — a bare model object
@@ -528,7 +530,11 @@ export class Device {
       const resolvedName = this.specByParam.get(stored.paramType)?.spec.name;
       if (!resolvedName || name === resolvedName) continue;
       this.applyParams(
-        { [stored.paramType]: typeof stored.value === "object" ? JSON.stringify(stored.value) : String(stored.value) },
+        {
+          [stored.paramType]:
+            this.rawParameters.get(this.namespace)?.get(stored.paramType) ??
+            (typeof stored.value === "object" ? JSON.stringify(stored.value) : String(stored.value)),
+        },
         stored.ts,
       );
       this.state.delete(name);
@@ -549,10 +555,7 @@ export class Device {
   private readonly parameterWrites = new ParameterWrites();
 
   /** Read retained raw parameter state without invoking getters or the freshness policy. */
-  private readonly readBoundParameter = (param: number): unknown => {
-    const spec = this.specByParam.get(param)?.spec;
-    return this.state.get(spec?.name ?? `${UNKNOWN_PARAM_PREFIX}${param}`)?.value;
-  };
+  private readonly readBoundParameter = (param: number): unknown => this.rawParameters.get(this.namespace)?.get(param);
 
   /** Current classification and reported-ID evidence over the supplied route context. */
   private bindingContext(ctx: CommandContext): CommandContext {
@@ -1124,10 +1127,13 @@ export class Device {
   applyParams(params: RawParams, ts: number = Date.now()): string[] {
     const writableBefore = this.binding ? writeAvailability(this.capabilities, this.binding.ctx) : undefined;
     this.rememberReported(this.namespace, params);
+    let rawParameters = this.rawParameters.get(this.namespace);
+    if (!rawParameters) this.rawParameters.set(this.namespace, (rawParameters = new Map()));
     const changed: string[] = [];
     for (const [rawKey, rawVal] of Object.entries(params)) {
       const pt = Number(rawKey);
       if (!Number.isFinite(pt)) continue;
+      rawParameters.set(pt, rawVal);
       (this.binding?.ctx.parameterWrites ?? this.parameterWrites).observe(pt, rawVal);
       // Naming precedence: a capability's PropertySpec (curated) → the param dictionary (all
       // known ids in this namespace) → `unknown_<pt>` passthrough (never dropped). The dict def is
