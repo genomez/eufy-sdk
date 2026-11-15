@@ -2181,6 +2181,9 @@ export class EufyMega extends EventEmitter {
       dispatch: async (cmd: Command) => {
         const current: PropertyInvocation = invocation ?? { ordinal: this.commandIntents.allocate() };
         if (current.guard && !this.guardOwner().current(current.guard)) return;
+        // An unresolved channel (NaN) would be written as channel 0 on the wire and could address another device.
+        if ("channel" in cmd && typeof cmd.channel === "number" && !Number.isInteger(cmd.channel))
+          throw new Error("Command requires a resolved device channel");
 
         const target = this.rtcDevice(sn);
         if (

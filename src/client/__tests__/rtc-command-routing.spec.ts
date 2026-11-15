@@ -84,6 +84,21 @@ describe("station-owned RTC command routing", () => {
     expect(rtc).not.toHaveBeenCalled();
     expect(p2p).not.toHaveBeenCalled();
   });
+
+  it.each(["T9000", "T8030"])(
+    "withholds a command with an unresolved channel on %s before any transport",
+    async (model) => {
+      const { internals, rtc, p2p } = fixture(model);
+      const sink = (
+        internals as unknown as { commandSinkFor(sn: string): { dispatch(cmd: Command): Promise<void> } }
+      ).commandSinkFor(CAMERA);
+      for (const channel of [NaN, 1.5, Infinity]) {
+        await expect(sink.dispatch({ ...command, channel } as Command)).rejects.toThrow("resolved device channel");
+      }
+      expect(rtc).not.toHaveBeenCalled();
+      expect(p2p).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("S1 attached-camera alarm routing", () => {

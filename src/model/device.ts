@@ -572,11 +572,13 @@ export class Device {
   private bindingContext(ctx: CommandContext): CommandContext {
     const catalogContext = ctx.dpCatalog ? ctx : this.binding?.ctx;
     const currentChannel = this.currentChannel;
+    // Capture a number, not `ctx`, so repeated rebinds do not retain a chain of earlier contexts.
+    const fallbackChannel = currentChannel ? NaN : ctx.channel;
     return {
       ...ctx,
       ...this.stationContext,
       get channel() {
-        return currentChannel ? currentChannel() : ctx.channel;
+        return currentChannel ? currentChannel() : fallbackChannel;
       },
       readParameter: this.readRawParameter,
       parameterWrites: ctx.parameterWrites ?? this.parameterWrites,
