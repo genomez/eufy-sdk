@@ -3298,11 +3298,12 @@ export class RtcCommandRouter {
     identity: RtcIdentity,
     signal?: AbortSignal,
     selected?: StationSession,
+    singleAttempt = false,
   ): Promise<StationSession> {
     signal?.throwIfAborted();
     let st = selected ?? this.sessions.get(sn);
     if (!st) {
-      st = this.createStationSession(sn, adminUserId, identity);
+      st = this.createStationSession(sn, adminUserId, identity, false, undefined, singleAttempt);
       this.sessions.set(sn, st);
     }
     st.leases++;
@@ -3328,6 +3329,7 @@ export class RtcCommandRouter {
       this.release(sn, st);
       const current = this.sessions.get(sn);
       if (
+        !singleAttempt &&
         st.icePolicy !== "relay" &&
         !signal?.aborted &&
         openingEpoch === this.epoch &&
@@ -3355,8 +3357,9 @@ export class RtcCommandRouter {
     identity: RtcIdentity,
     replacement = false,
     icePolicy = this.sessionIcePolicy(),
+    singleAttempt = false,
   ): StationSession {
-    const maxCallRetries = replacement ? 0 : this.deps.maxCallRetries;
+    const maxCallRetries = replacement || singleAttempt ? 0 : this.deps.maxCallRetries;
     if (
       maxCallRetries !== undefined &&
       (!Number.isSafeInteger(maxCallRetries) || maxCallRetries < 0 || maxCallRetries > 3)
@@ -3976,8 +3979,15 @@ export class RtcCommandRouter {
   /** Timed-out queries quarantine their channel/subcommand for at most 45 seconds. */
   private readonly retiredPayloadQueries = new WeakMap<RtcSession, Set<string>>();
 
-  /** Serialized SET_PAYLOAD query; replies are scoped to the current station owner and device channel. */
-  async payloadQuery(sn: string, subCmd: number, opts: { timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+  /**
+   * Serialized SET_PAYLOAD query scoped to the station owner and device channel. Diagnostic reads
+   * neither cancel optional probes nor retry connection setup; the query command is never replayed.
+   */
+  async payloadQuery(
+    sn: string,
+    subCmd: number,
+    opts: { timeoutMs?: number; diagnostic?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
     const timeoutMs = opts.timeoutMs ?? 15_000;
     if (
       !Number.isInteger(subCmd) ||
@@ -4005,9 +4015,13 @@ export class RtcCommandRouter {
       (stationSn !== sn && channel === 255)
     )
       throw new Error("RTC payload query requires a known device channel and authenticated station");
-    this.preemptRecordingReads(stationSn);
-    this.eventTableProbes.get(stationSn)?.abort();
-    this.playbackProbes.get(stationSn)?.controller.abort();
+    if (opts.diagnostic && !this.workOwner(stationSn).idle)
+      throw new Error("RTC diagnostic query requires an idle station");
+    if (!opts.diagnostic) {
+      this.preemptRecordingReads(stationSn);
+      this.eventTableProbes.get(stationSn)?.abort();
+      this.playbackProbes.get(stationSn)?.controller.abort();
+    }
     const member = (station.raw as { member?: { admin_user_id?: string } } | undefined)?.member;
     const accountId = member?.admin_user_id || identity.userId;
     const ownsIdentity = () => {
@@ -4030,10 +4044,11 @@ export class RtcCommandRouter {
     const timer = setTimeout(() => controller.abort(new Error("RTC payload query timed out")), timeoutMs);
     let st: StationSession | undefined;
     try {
-      st = await this.stationSession(stationSn, accountId, identity, controller.signal);
+      st = await this.stationSession(stationSn, accountId, identity, controller.signal, undefined, opts.diagnostic);
       st.pendingExchanges++;
       const current = st;
       const queryKey = `${channel}:${subCmd}`;
+      if (opts.diagnostic && !current.scheduler.idle) throw new Error("RTC diagnostic query requires an idle station");
       return await this.workOwner(stationSn).enqueue({
         target: sn,
         kind: "read",

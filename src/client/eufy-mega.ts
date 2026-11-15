@@ -1174,6 +1174,7 @@ export class EufyMega extends EventEmitter {
 
   /** Apply qualified RTC information and dispatch scoped notifications through the model event path. */
   private onRtcFrame(stationSn: string, frame: PortalResponse, identity?: RtcReportIdentity): void {
+    if (frame.commandId === 1351 && frame.cmd === 6482) return;
     const shadow: (() => void)[] = [];
     this.handleRtcFrame(stationSn, frame, identity, shadow);
     this.finishShadow(shadow);
@@ -1628,6 +1629,47 @@ export class EufyMega extends EventEmitter {
         timeoutMs: remaining,
         waitForRenewal: true,
       });
+    }
+  }
+
+  /** Stations with an outstanding on-demand diagnostic read. */
+  private readonly diagnosticQueries = new Set<string>();
+
+  /**
+   * One on-demand, empty-body diagnostic query for an attached T9000 camera. Only command 6482
+   * (APP_CMD_GET_SOLAR_PANEL_CONNECT_24H) is allowed; its wire and reply semantics remain unverified.
+   * Returns the decoded payload without interpreting or publishing it. Requires a cached, uniquely
+   * resolved camera channel, allows one pending diagnostic per station, and expires after 15 seconds.
+   * No command retry, recording-probe cancellation, polling, or state update is performed.
+   */
+  async diagnosticQuery(
+    sn: string,
+    cmd: number,
+  ): Promise<{ ok: boolean; reply?: Record<string, unknown>; error?: string }> {
+    if (cmd !== 6482) return { ok: false, error: "Diagnostic command is not allowed" };
+    const devices = this.registry.list();
+    const target = devices.find((device) => device.sn === sn);
+    const station = target && devices.find((device) => device.sn === target.stationSn);
+    if (!target || !station || target.sn === station.sn || !RtcCommandRouter.claimsDevice(station))
+      return { ok: false, error: "Diagnostic query requires a T9000-attached camera" };
+    if (!this.parentStationContext(target).channelIsUnambiguous)
+      return { ok: false, error: "Diagnostic query requires a resolved camera channel" };
+    if (this.diagnosticQueries.has(station.sn))
+      return { ok: false, error: "A diagnostic query is already pending for this station" };
+    this.diagnosticQueries.add(station.sn);
+    try {
+      const reply = await this.rtc.payloadQuery(sn, cmd, { timeoutMs: 15_000, diagnostic: true });
+      return { ok: true, reply };
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof Error && error.message === "RTC payload query timed out"
+            ? "Diagnostic query timed out"
+            : "Diagnostic query failed",
+      };
+    } finally {
+      this.diagnosticQueries.delete(station.sn);
     }
   }
 
