@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, CommandReceipt } from "../../core/contracts.js";
 import type { EufyDevice } from "../../core/types.js";
 import { Device } from "../../model/device.js";
@@ -213,4 +213,196 @@ it("initializes the authenticated scope before a generic write and resets on acc
   auth.mockReturnValue({ userId: "fixture-replacement-owner", authToken: "synthetic" });
   await f.app.setProperty("fx-cam-a", "motionLightMode", 2);
   expect(payload(f)).toMatchObject({ brightness: 50, time: 30, mode: 2 });
+});
+
+/** Synthetic full reports, including location-shaped fields and unrecognized extensions. */
+const reportedMotion = {
+  enable: 1,
+  time: 180,
+  brightness: 100,
+  mode: 1,
+  schedule: [{ start: "18:00", end: "23:00", weekdays: [1, 3] }],
+  sunset2rise: 0,
+  latitude: "0.000000",
+  longtitude: "0.000000",
+  extension: { retained: [true, 7] },
+};
+const reportedCapture = {
+  cur_mode: 0,
+  mode_0: { quality: 2, audio: 1 },
+  mode_1: { quality: 3, audio: 0 },
+  extension: { retained: true },
+};
+
+function encodeReport(value: unknown, wrappers: number): string {
+  let raw = JSON.stringify(value);
+  for (let i = 0; i < wrappers; i++) raw = Buffer.from(raw).toString("base64");
+  return raw;
+}
+
+describe("facade composite writes use getter reports", () => {
+  it.each([
+    { property: "recordingQuality", value: "720P" },
+    { property: "motionLightBrightness", value: 80 },
+    { property: "lightSchedule", value: "[]" },
+  ])("builds $property from realtime-only reports after advertising its write", async ({ property, value }) => {
+    const f = fixture();
+    const sn = "fx-cam-a";
+    f.records[sn]!.params = { 1400: "1" };
+    f.records[sn]!.dpParams = {
+      2731: encodeReport(reportedCapture, 0),
+      1422: encodeReport(reportedMotion, 0),
+      1421: encodeReport(reportedMotion, 0),
+    };
+    const device = await f.app.getDevice(sn);
+    expect(
+      device
+        .describe()
+        .details.flatMap((detail) => detail.reads)
+        .find((read) => read.property === property),
+    ).toMatchObject({ writable: true });
+    await f.app.setProperty(sn, property, value);
+    expect(f.sent).toHaveLength(1);
+    expect(f.app.getPropertyPreparationDiagnostics().recent[0]?.phase).toBe("dispatch_preparation");
+  });
+
+  it.each(
+    [0, 1, 2].flatMap((wrappers) =>
+      [false, true].flatMap((held) => ["missing", "malformed", "stale"].map((cloud) => ({ wrappers, held, cloud }))),
+    ),
+  )("preserves $wrappers wrappers, held=$held, cloud=$cloud", async ({ wrappers, held, cloud }) => {
+    const f = fixture();
+    const sn = "fx-cam-a";
+    const record = f.records[sn]!;
+    record.params =
+      cloud === "missing"
+        ? { 1045: "1", 1400: "1" }
+        : cloud === "malformed"
+          ? { ...params, 2731: "2", 1422: "100", 1421: "[]" }
+          : { ...params };
+    f.cams[0]!.params = record.params;
+    record.dpParams = {
+      2731: encodeReport(reportedCapture, wrappers),
+      1422: encodeReport(reportedMotion, wrappers),
+      1421: encodeReport(reportedMotion, wrappers),
+    };
+    f.internal.applyRealtimeState(sn, record.dpParams);
+    const device = held ? await f.app.getDevice(sn) : undefined;
+    if (device) {
+      expect(device.camera!()!.recordingQuality).toBe(2);
+      expect(device.light!()!.motionLightBrightness).toBe(100);
+      expect(device.light!()!.motionLightDuration).toBe(180);
+      expect(device.light!()!.motionLightMode).toBe(1);
+      expect(device.light!()!.lightSchedule).toBe(JSON.stringify(reportedMotion.schedule));
+      expect(
+        device
+          .describe()
+          .details.flatMap((detail) => detail.reads)
+          .find((read) => read.property === "recordingQuality"),
+      ).toMatchObject({ writable: true });
+    }
+    await f.app.setProperty(sn, "recordingQuality", "720P");
+    await f.app.setProperty(sn, "motionLightBrightness", 80);
+    await f.app.setProperty(sn, "lightSchedule", "[]");
+    expect(f.sent.map(({ c }) => c)).toEqual([
+      {
+        kind: "raw-text",
+        cmd: 2731,
+        channel: 2,
+        text: encodeReport({ ...reportedCapture, mode_0: { ...reportedCapture.mode_0, quality: 1 } }, 1),
+      },
+      {
+        kind: "set-payload",
+        cmd: 1422,
+        channel: 2,
+        mValue3: 0,
+        form: undefined,
+        payload: { ...reportedMotion, brightness: 80 },
+      },
+      {
+        kind: "set-payload",
+        cmd: 1421,
+        channel: 2,
+        mValue3: 0,
+        form: undefined,
+        payload: { ...reportedMotion, schedule: [] },
+      },
+    ]);
+    if (device) {
+      expect(device.camera!()!.recordingQuality).toBe(2);
+      expect(device.light!()!.motionLightBrightness).toBe(100);
+      expect(device.light!()!.lightSchedule).toBe(JSON.stringify(reportedMotion.schedule));
+    }
+    expect(f.app.api.post).not.toHaveBeenCalled();
+  });
+
+  it("uses newer live reports over both halves of an older command record", async () => {
+    const f = fixture();
+    const sn = "fx-cam-a";
+    const device = await f.app.getDevice(sn);
+    f.records[sn]!.dpParams = { ...params };
+    f.internal.applyRealtimeState(sn, {
+      2731: encodeReport(reportedCapture, 2),
+      1422: encodeReport(reportedMotion, 1),
+      1421: encodeReport(reportedMotion, 0),
+    });
+    await f.app.setProperty(sn, "recordingQuality", "720P");
+    await f.app.setProperty(sn, "motionLightBrightness", 80);
+    await f.app.setProperty(sn, "lightSchedule", "[]");
+    expect(f.sent[0]!.c).toMatchObject({
+      text: encodeReport({ ...reportedCapture, mode_0: { ...reportedCapture.mode_0, quality: 1 } }, 1),
+    });
+    expect(payload(f, 1)).toEqual({ ...reportedMotion, brightness: 80 });
+    expect(payload(f, 2)).toEqual({ ...reportedMotion, schedule: [] });
+    expect(device.light!()!.motionLightBrightness).toBe(100);
+  });
+
+  it("reads a newer report when a queued facade write dispatches, retaining ACKed fields", async () => {
+    const f = fixture();
+    const sn = "fx-cam-a";
+    const device = await f.app.getDevice(sn);
+    let release!: () => void;
+    vi.mocked(f.internal.commandSinkFor).mockImplementation(() => ({
+      dispatch: async (c) => {
+        f.sent.push({ sn, c });
+        if (f.sent.length === 1) await new Promise<void>((resolve) => (release = resolve));
+      },
+    }));
+    const first = f.app.setProperty(sn, "motionLightBrightness", 80);
+    await ready();
+    expect(f.sent).toHaveLength(1);
+    const second = f.app.setProperty(sn, "motionLightDuration", 45);
+    await ready();
+    const newer = { ...reportedMotion, brightness: motion.brightness };
+    f.internal.applyRealtimeState(sn, { 1422: encodeReport(newer, 2) });
+    release();
+    await Promise.all([first, second]);
+    expect(payload(f)).toEqual({ ...newer, brightness: 80, time: 45 });
+    expect(device.light!()!.motionLightBrightness).toBe(motion.brightness);
+  });
+
+  it("uses a cloud transition accepted by the existing poll ordering", async () => {
+    const f = fixture();
+    const sn = "fx-cam-a";
+    const device = await f.app.getDevice(sn);
+    f.internal.applyRealtimeState(sn, { 1422: encodeReport(reportedMotion, 0) });
+    const cloud = { ...reportedMotion, enable: 0, mode: 2 };
+    f.internal.applyPolledParams([
+      { deviceSn: sn, paramType: 1422, from: encodeReport(reportedMotion, 0), to: encodeReport(cloud, 0) },
+    ]);
+    await f.app.setProperty(sn, "motionLightBrightness", 80);
+    expect(payload(f)).toEqual({ ...cloud, brightness: 80 });
+    expect(device.light!()!.motionLightEnabled).toBe(false);
+  });
+
+  it("refuses an invalid live report instead of resurrecting valid cloud data", async () => {
+    const f = fixture();
+    const device = await f.app.getDevice("fx-cam-a");
+    f.internal.applyRealtimeState("fx-cam-a", { 2731: "bad", 1422: "bad", 1421: "bad" });
+    expect(device.camera!()!.setRecordingQuality).toBeUndefined();
+    await expect(f.app.setProperty("fx-cam-a", "recordingQuality", "720P")).rejects.toThrow();
+    await expect(f.app.setProperty("fx-cam-a", "motionLightBrightness", 80)).rejects.toThrow(/valid reported/);
+    await expect(f.app.setProperty("fx-cam-a", "lightSchedule", "[]")).rejects.toThrow(/valid reported/);
+    expect(f.sent).toEqual([]);
+  });
 });

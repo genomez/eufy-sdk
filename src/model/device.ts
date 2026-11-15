@@ -382,7 +382,7 @@ export class Device {
    */
   private bound = false;
   /** Bound context and optional synchronous payload decoder for scalar cached reads. */
-  private propertyReadContext: AvailabilityContext = { readParameter: (param) => this.readBoundParameter(param) };
+  private propertyReadContext: AvailabilityContext = { readParameter: (param) => this.readRawParameter(param) };
   /** Supplied read-context membership, separate from retained evidence used to install getters. */
   private diagnosticReadParamIds = new Set<number>();
   private propertyRawDp?: RawDpCodec;
@@ -554,8 +554,9 @@ export class Device {
   /** Composite ownership for a model bound without a facade-owned coordinator. */
   private readonly parameterWrites = new ParameterWrites();
 
-  /** Read retained raw parameter state without invoking getters or the freshness policy. */
-  private readonly readBoundParameter = (param: number): unknown => this.rawParameters.get(this.namespace)?.get(param);
+  /** Read retained raw parameter state in the current namespace without invoking freshness. @internal */
+  readonly readRawParameter = (param: number): string | number | boolean | undefined =>
+    this.rawParameters.get(this.namespace)?.get(param);
 
   /** Current classification and reported-ID evidence over the supplied route context. */
   private bindingContext(ctx: CommandContext): CommandContext {
@@ -563,7 +564,7 @@ export class Device {
     return {
       ...ctx,
       ...this.stationContext,
-      readParameter: this.readBoundParameter,
+      readParameter: this.readRawParameter,
       parameterWrites: ctx.parameterWrites ?? this.parameterWrites,
       codec: this.codec,
       model: this.recordFacts.model,

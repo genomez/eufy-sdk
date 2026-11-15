@@ -4595,7 +4595,10 @@ export class EufyMega extends EventEmitter {
       // Topology as the record states it: a parent that isn't the device itself means HomeBase-attached.
       homeBaseAttached: !!rec.parentSn && rec.parentSn !== sn,
       ...this.parentStationContext(dev),
-      readParameter: (param) => rec.params[param],
+      readParameter: (param) => {
+        const device = this.liveDevices.get(sn)?.deref();
+        return device ? device.readRawParameter(param) : (rec.dpParams?.[param] ?? rec.params[param]);
+      },
       parameterWrites: this.parameterWritesFor(sn),
       dpCatalog: resolved.codec === "vacuum" || resolved.codec === "mower" ? dpCatalog : undefined,
     };
