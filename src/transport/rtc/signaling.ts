@@ -278,7 +278,7 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
       controller.signal.throwIfAborted();
       if (!res.ok || body.code !== 0 || !body.data) {
         throw new RtcSignError(
-          `RTC sign for ${this.opts.stationSn} refused: HTTP ${res.status} ${withoutTokenEcho(body.msg ?? "")}`.trim(),
+          `RTC sign refused: HTTP ${res.status} ${withoutTokenEcho(body.msg ?? "").replaceAll(this.opts.stationSn, "<redacted>")}`.trim(),
           res.status,
           body.code,
         );
@@ -313,7 +313,7 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
     if (generation !== this.generation) throw new Error("RTC signaling closed");
     const protocols = ["v1", base64urlJson(this.subprotocolPayload(sign))];
     const timeoutMs = this.opts.connectTimeoutMs ?? 15_000;
-    this.logger.debug(`[rtc] ${this.opts.stationSn} signalling connect ${this.wsUrl}`);
+    this.logger.debug("[rtc] signalling connect");
     await new Promise<void>((resolve, reject) => {
       const ws = this.createSocket(this.wsUrl, { protocols, origin: PORTAL_ORIGIN });
       this.ws = ws;
@@ -350,8 +350,8 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
         this.ws = undefined;
         const code = ev.code ?? 1006;
         const reason = ev.reason ?? "";
-        this.logger.debug(`[rtc] ${this.opts.stationSn} signalling closed ${code} ${reason}`);
-        if (!opened) reject(new Error(`RTC signalling closed before open: ${code} ${reason}`.trim()));
+        this.logger.debug(`[rtc] signalling closed ${code}`);
+        if (!opened) reject(new Error(`RTC signalling closed before open: ${code}`));
         this.emit("close", code, reason);
       });
       ws.addEventListener("error", (ev) => {
@@ -451,8 +451,8 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
       if (!this.isOpen) return;
       try {
         this.sendAuth();
-      } catch (e) {
-        this.logger.warn(`[rtc] ${this.opts.stationSn} signalling keepalive failed`, e);
+      } catch {
+        this.logger.warn("[rtc] signalling keepalive failed");
       }
     }, SIGNALING_KEEPALIVE_MS);
     this.keepalive.unref?.();

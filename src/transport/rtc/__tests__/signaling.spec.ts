@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { noopLogger } from "../../../core/logger.js";
 import type { RtcPeer } from "../peer.js";
 import { RtcSession } from "../session.js";
 import {
@@ -381,5 +382,50 @@ describe("socket handshake", () => {
     s.close();
     expect(closed).toHaveBeenCalledWith(1000, "bye");
     expect(c.isOpen).toBe(false);
+  });
+});
+
+describe("signaling identity privacy", () => {
+  it("omits station identity from debug, warn, and sign refusal text", async () => {
+    const logger = { ...noopLogger, debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const f = client({ stationSn: "fixture-private-station", logger });
+    try {
+      vi.useFakeTimers();
+      const connecting = f.c.connect();
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+      const socket = f.sockets[0]!;
+      socket.open();
+      await connecting;
+      vi.spyOn(socket, "send").mockImplementation(() => {
+        throw new Error(f.opts.stationSn);
+      });
+      await vi.advanceTimersByTimeAsync(60000);
+      socket.close();
+      expect(logger.warn).toHaveBeenCalled();
+      expect(logger.debug).toHaveBeenCalled();
+      expect(
+        JSON.stringify([
+          logger.debug.mock.calls,
+          logger.info.mock.calls,
+          logger.warn.mock.calls,
+          logger.error.mock.calls,
+        ]),
+      ).not.toContain(f.opts.stationSn);
+    } finally {
+      f.c.close();
+      vi.useRealTimers();
+    }
+    const refused = client({
+      stationSn: "fixture-private-station",
+      fetch: vi.fn(async () => ({
+        ok: false,
+        status: 401,
+        json: async () => ({ code: 26000, msg: "token not exist fixture-private-station" }),
+      })) as unknown as typeof fetch,
+    });
+    const error = (await refused.c.fetchSign().catch((e: unknown) => e)) as RtcSignError;
+    expect(String(error)).not.toContain(refused.opts.stationSn);
+    expect(error.stack).not.toContain(refused.opts.stationSn);
+    expect(error.tokenRevoked).toBe(true);
   });
 });

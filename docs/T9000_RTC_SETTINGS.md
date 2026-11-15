@@ -24,13 +24,15 @@ Station-context resolution promotes retained unknown parameters into their resol
 
 Recording quality reads retain the existing **active-mode** semantics. Writes change only `mode_0.quality`; `cur_mode`, `mode_1`, extra mode fields, and unknown config fields are preserved. Thus if `cur_mode` selects mode 1, the active quality read can remain unchanged after editing mode 0. Missing or malformed current capture configs refuse the write. Parameter 1286 is never used for this setting.
 
-Composite writes serialize per device and parameter (1421, 1422, 2731), including `setAutoSpotlight` on 1422 and the generic property API. Fresh handles from the same facade share that ownership. Each queued write rebuilds against the latest device report or its ACKed predecessor. Rejected, failed, expired, or otherwise unacknowledged writes do not advance the composition overlay. A newer report supersedes the overlay, including when it arrives before the pending ACK. Getters, retained properties, and observation timestamps still describe reports; an ACK does not manufacture observed state. No network read or compare-and-swap isolation from another client's writes is provided. Obtain a current report before editing an old retained configuration.
+Composite writes serialize per device and parameter (1421, 1422, 2731), including `setAutoSpotlight` on 1422 and the generic property API. Fresh handles from the same facade share that ownership. Composition starts from the latest observed configuration and applies ACKed patches per explicit field, including atomic schedule arrays and `mode_0.quality`. Each patch retains its pre-write reported baseline and ACK timestamp: identical stale re-observations preserve it, while any different reported field value confirms or replaces it. A lagging report confirming one field leaves other fields pending. Patches expire 120 seconds after ACK; failed or unacknowledged writes never create them. Reports arriving mid-flight use the same per-field precedence. Getters and observation timestamps continue to describe reported state.
+
+Queued unsent intents coalesce by device, parameter, and explicit field; the last value wins. Superseded callers reject without sending. A device admits at most 32 queued intents, each with a 60-second enqueue deadline; the in-flight intent is preserved and other parameters remain independent. Lifecycle changes clear patches and reject unsent work. No network read or compare-and-swap isolation from another client's writes is provided. Obtain a current report before editing an old retained configuration.
 
 ## Doorbell quick responses
 
 - `doorbell.quickResponses({ timeoutMs? })` now works with the RTC media provider. It returns the existing `QuickResponse[]` (`voiceId`, `name`, optional `path`, and `custom`) from 1350/6237 → 1351/6237 `voice_list`.
 - `doorbell.playQuickResponse(voiceId, { engage? })` joins the existing media provider, waits up to 25 seconds for actual video delivery, then waits at least 2.5 seconds before direct-binary 1706. It retains the stream for another 1.5 seconds and detaches its own consumer. RTC always joins a consumer, including with `engage: false`; P2P retains its existing override.
-- Query replies require the current station session, notification link/envelope, device channel, and matching inner command. Nonzero segments must match; unsegmented notifications are temporally attributed within one serialized exchange. A timed-out query is retired without closing the station session, disrupting live streams, or dropping other queued commands. The same channel/subcommand query is refused until session renewal because a late unsegmented reply cannot be safely attributed. Other queries remain usable. Rejections include the numeric device code. Acknowledgement alone does not answer a query.
+- Query replies require the current station session, notification link/envelope, device channel, and matching inner command. Nonzero segments must match; unsegmented notifications are temporally attributed within one serialized exchange. A timed-out query is retired without closing the station session, disrupting live streams, or dropping other queued commands. The same channel/subcommand query is quarantined for at most 45 seconds; a matching late reply drains the quarantine early. Replies delayed beyond that bound remain ambiguous because unsegmented notifications have no transaction identity. Other queries remain usable. Rejections include the numeric device code. Acknowledgement alone does not answer a query.
 
 ## Transport gate and read-only members
 
@@ -46,13 +48,17 @@ Unlisted new scalar/text routes have no setter: this includes anti-theft 1015, R
 
 The gate runs after capability routing, applies to described setters and generic write intents, and preserves getter evidence. It removes `camera.setPrivacy` (the unsupported privacy burst). It makes `light.isOn` read-only on families whose switch builder requires int-string: the indoor/outdoor 1080p/2K families, outdoor PT, Cam2/Cam2C/Pro, and Cam3/Cam3C. Their `light.set` setter is absent; undescribed `on`/`off` aliases still refuse through transport admission. T8425's 1700 light switch remains writable. Explicit `p2p-int-string` intents remain unsupported. Value-dependent setters are withheld if either emitted branch is uncarryable. Unprobeable builders retain their explicit runtime refusal; transport admission still runs before send.
 
+`motion.setTestMode` remains unsupported for T9000 sensor types; no additional write wire is admitted.
+
+`rtsp.published` remains a retained read on T9000; publication setters and aliases are withheld.
+
 Known string parameters, including 1286, 1718, and 2731, cannot take binary scalar writes. The facade also checks the complete security parameter dictionary for string-valued slots. Dingdong ringtone retains 1350/1718 `{dingdong_ringtone}` with `mValue3: 0`. HomeBase alarm tone 1281 and prompt volume 1292 retain their existing 1350/0 routes. Motion sensitivity 1276 retains the device channel in its JSON body.
 
 Receipts and command diagnostics contain numeric headers and finite outcomes, without parameter payloads or identities. RTC connection logs omit station identifiers and candidate exception text. Location fields are preserved in config bodies and are never included in settings diagnostics.
 
-Known retained-state item: `Device.toJSON()` and `getProperties()` can expose the complete reported 1422 configuration, including location fields. This predates these settings changes and is unchanged. Settings diagnostics and logs do not include these fields. Non-T9000 devices retain the published .15 state names and decoded values (`motionActivateLight` for 1422; `unknown_1421` for 1421).
+Known retained-state item: `Device.toJSON()` and `getProperties()` can expose the complete reported 1422 configuration, including location fields. This predates these settings changes and is unchanged. The generic composite-write context also retains its existing cloud-only parameter read; realtime-only `dpParams` composition is outside this revision. Settings diagnostics and logs do not include these fields. Non-T9000 devices retain the published .15 state names and decoded values (`motionActivateLight` for 1422; `unknown_1421` for 1421).
 
-No probe HTTP entry points, experimental portal-spec types, or frame recorder were imported into this release branch. No bridge or integration files changed.
+No probe HTTP entry points, experimental portal-spec types, or frame recorder were imported into this release branch. This SDK revision changes no external runtime.
 
 ## Implementation file map
 
@@ -73,8 +79,8 @@ Package metadata: `package.json` and `package-lock.json` now identify experiment
 
 ## Local validation
 
-- `npm test -- t9000 control-command rtc-quick-response settings-wire-regression src/transport/rtc/__tests__/command-router.spec.ts src/model/capabilities/__tests__/rtsp.spec.ts src/model/capabilities/__tests__/property-id-integrity.spec.ts`: 274 passed, 11 files. Cold construction, fresh facade reads, delayed station context, observation timestamps, recording-quality labels, missing capture config, and unchanged non-T9000 state/command bodies are covered.
-- `npm test`: 7,628 passed, 8 skipped, all 330 files passed. The test matrix starts from the published .15 tree and excludes the probe branch's feature tests.
+- `npm test -- t9000 parameter-writes signaling control-command rtc-quick-response settings-wire-regression src/transport/rtc/__tests__/command-router.spec.ts src/model/capabilities/__tests__/rtsp.spec.ts src/model/capabilities/__tests__/property-id-integrity.spec.ts`: 329 passed, 15 files. Field-baseline precedence, stale refreshes, lagging polls, in-flight reports, TTL expiry, account scope, bounded/coalesced queues, signaling privacy, and bounded query recovery are covered. Cold construction, fresh facade reads, delayed station context, observation timestamps, recording-quality labels, missing capture config, and unchanged non-T9000 state/command bodies are covered.
+- `npm test`: 7,652 passed, 8 skipped, all 332 files passed. No timing flakes were observed in this run. The test matrix starts from the published .15 tree and excludes the probe branch's feature tests.
 - `npm run typecheck`: passed, zero diagnostics.
 - `npm run build`: passed.
 - `npm run check:esm`: passed, 374 exports.

@@ -5,7 +5,7 @@ import type { RtcSession } from "../../transport/rtc/session.js";
 import type { EufyDevice } from "../../core/types.js";
 import type { Command } from "../../core/contracts.js";
 import { noopLogger } from "../../core/logger.js";
-import { buildPortalHeader, parsePortalHeader } from "../../transport/rtc/portal-packet.js";
+import { buildPortalHeader, parsePortalHeader, PortalLinkType } from "../../transport/rtc/portal-packet.js";
 import { bind } from "../../model/capabilities/__tests__/bind.js";
 import type { DoorbellActions } from "../../model/capabilities/doorbell.js";
 
@@ -45,6 +45,9 @@ function fixture(autoAck = true) {
             1,
           ),
         );
+      return true;
+    },
+    sendRaw() {
       return true;
     },
     close() {
@@ -366,6 +369,107 @@ describe("query isolation and live privacy", () => {
         expect(output).not.toContain(secret);
       expect(f.logger.info).toHaveBeenCalled();
       expect(errors.length).toBeGreaterThan(0);
+    } finally {
+      f.router.close();
+    }
+  });
+});
+
+describe("bounded query quarantine", () => {
+  async function timeout(f: ReturnType<typeof fixture>) {
+    const first = f.router.payloadQuery(f.target.sn, 6237, { timeoutMs: 100 }).catch((e: unknown) => e);
+    await ready();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(String(await first)).toMatch(/RTC payload query timed out|expired_before_send/);
+  }
+  async function retry(f: ReturnType<typeof fixture>) {
+    const next = f.router.payloadQuery(f.target.sn, 6237);
+    await ready();
+    f.notify({ segment: 0 });
+    expect((await next).voice_list).toBeInstanceOf(Array);
+  }
+  it.each([false, true])("lifts quarantine after 45 seconds on a held session, busy=%s", async (busy) => {
+    vi.useFakeTimers();
+    const f = fixture();
+    try {
+      const stream = await f.router.mediaProviderFor(f.target.sn).live();
+      const stopped = vi.fn();
+      stream.on("stop", stopped);
+      const body = Buffer.alloc(30);
+      body.writeUInt32LE(8, 0);
+      body[4] = 1;
+      body[5] = 1;
+      Buffer.from([0, 0, 0, 1, 0x26, 1, 0xaf, 0]).copy(body, 22);
+      const media = setInterval(
+        () =>
+          f.session.emit(
+            "mediaData",
+            Buffer.concat([buildPortalHeader(1300, body.length, 101, 0, 0), body]),
+            PortalLinkType.LIVE,
+          ),
+        1000,
+      );
+      stream.on("stop", () => clearInterval(media));
+      await timeout(f);
+      await vi.advanceTimersByTimeAsync(30000);
+      if (busy)
+        await f.router.dispatchCommand(f.target.sn, {
+          kind: "set-param",
+          param: 1045,
+          value: 1,
+          form: "direct-binary",
+          channel: 2,
+        });
+      await vi.advanceTimersByTimeAsync(14999);
+      await expect(f.router.payloadQuery(f.target.sn, 6237)).rejects.toThrow(/quarantine/);
+      await vi.advanceTimersByTimeAsync(1);
+      await retry(f);
+      expect(stopped).not.toHaveBeenCalled();
+      expect(f.createSession).toHaveBeenCalledOnce();
+      stream.stop();
+    } finally {
+      f.router.close();
+    }
+  });
+  it.each([0, 1])("drains a matching late reply early, segmented=%s", async (segmented) => {
+    vi.useFakeTimers();
+    const f = fixture();
+    try {
+      await timeout(f);
+      for (const wrong of [
+        { link: 1 },
+        { channel: 3 },
+        { cmd: 6238 },
+        { segment: 200 },
+        { outer: 1350 },
+        { response: 1 },
+        { payload: [] },
+      ])
+        f.notify(wrong);
+      await expect(f.router.payloadQuery(f.target.sn, 6237)).rejects.toThrow(/quarantine/);
+      f.notify(segmented ? {} : { segment: 0 });
+      await retry(f);
+      expect(f.createSession).toHaveBeenCalledOnce();
+    } finally {
+      f.router.close();
+    }
+  });
+  it("does not quarantine a query that times out before send", async () => {
+    vi.useFakeTimers();
+    const f = fixture(false);
+    try {
+      const block = f.router.dispatchCommand(f.target.sn, { kind: "set-payload", cmd: 1716, payload: {}, channel: 2 });
+      await ready();
+      await timeout(f);
+      expect(f.packets).toHaveLength(1);
+      const header = parsePortalHeader(f.packets[0]!)!;
+      f.session.emit(
+        "commandData",
+        Buffer.concat([buildPortalHeader(header.commandId, 4, header.channel, header.segment, 1), Buffer.alloc(4)]),
+        1,
+      );
+      await block;
+      await retry(f);
     } finally {
       f.router.close();
     }

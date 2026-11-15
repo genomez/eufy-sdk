@@ -802,18 +802,23 @@ export const CAMERA_MEMBERS = {
           ? ["720P", "1080P", "3K"].indexOf(v) + 1
           : resolveRecordingQualityTier(v);
       if (q != null && t9000) {
-        return parameterCommand(CAMERA_CMD.RECORDING_QUALITY_SET, ctx, (raw) => {
-          const cfg = captureConfig(raw);
-          if (!cfg) throw new Error("Recording quality requires a valid reported capture config");
-          const primary = cfg.mode_0 as Record<string, unknown>;
-          cfg.mode_0 = { ...primary, quality: q };
-          return {
-            kind: "raw-text",
-            cmd: CAMERA_CMD.RECORDING_QUALITY_SET,
-            text: Buffer.from(JSON.stringify(cfg)).toString("base64"),
-            channel: ctx.channel,
-          };
-        });
+        return parameterCommand(
+          CAMERA_CMD.RECORDING_QUALITY_SET,
+          ctx,
+          (raw) => {
+            const cfg = captureConfig(raw);
+            if (!cfg) throw new Error("Recording quality requires a valid reported capture config");
+            const primary = cfg.mode_0 as Record<string, unknown>;
+            cfg.mode_0 = { ...primary, quality: q };
+            return {
+              kind: "raw-text",
+              cmd: CAMERA_CMD.RECORDING_QUALITY_SET,
+              text: Buffer.from(JSON.stringify(cfg)).toString("base64"),
+              channel: ctx.channel,
+            };
+          },
+          ["mode_0.quality"],
+        );
       }
       return q == null
         ? undefined

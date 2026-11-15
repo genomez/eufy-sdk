@@ -3973,7 +3973,7 @@ export class RtcCommandRouter {
     }
   }
 
-  /** Queries with timed-out unsegmented replies cannot be reused on the same session. */
+  /** Timed-out queries quarantine their channel/subcommand for at most 45 seconds. */
   private readonly retiredPayloadQueries = new WeakMap<RtcSession, Set<string>>();
 
   /** Serialized SET_PAYLOAD query; replies are scoped to the current station owner and device channel. */
@@ -4049,7 +4049,7 @@ export class RtcCommandRouter {
           )
             throw new Error("RTC payload query owner changed");
           if (this.retiredPayloadQueries.get(current.session)?.has(queryKey))
-            throw new Error("RTC payload query retired until session renewal");
+            throw new Error("RTC payload query retired during reply quarantine");
           const segment = current.seg.next();
           return new Promise<Record<string, unknown>>((resolve, reject) => {
             const cleanup = () => {
@@ -4066,6 +4066,38 @@ export class RtcCommandRouter {
               let retired = this.retiredPayloadQueries.get(current.session);
               if (!retired) this.retiredPayloadQueries.set(current.session, (retired = new Set()));
               retired.add(queryKey);
+              const retirement = retired;
+              const clearRetirement = () => {
+                clearTimeout(quarantine);
+                current.session.off("commandData", onLateData);
+                current.session.off("close", clearRetirement);
+                retirement.delete(queryKey);
+              };
+              const onLateData = (packet: Buffer, link: number) => {
+                const frame = parsePortalPacket(packet, link);
+                if (
+                  !frame ||
+                  this.sessions.get(stationSn) !== current ||
+                  !ownsIdentity() ||
+                  link !== PortalLinkType.NOTIFY ||
+                  frame.commandId !== PORTAL_CMD_NOTIFY_PAYLOAD ||
+                  frame.isResponse !== 0 ||
+                  frame.channel !== channel ||
+                  frame.cmd !== subCmd ||
+                  (frame.segment !== segment && frame.segment !== 0)
+                )
+                  return;
+                const data = frame.data as { payload?: unknown; code?: number } | undefined;
+                if (
+                  (typeof data?.code === "number" && data.code !== 0) ||
+                  (data?.payload && typeof data.payload === "object" && !Array.isArray(data.payload))
+                )
+                  clearRetirement();
+              };
+              const quarantine = setTimeout(clearRetirement, 45_000);
+              quarantine.unref?.();
+              current.session.on("commandData", onLateData);
+              current.session.once("close", clearRetirement);
               fail(new Error("RTC payload query timed out"));
             };
             const onData = (packet: Buffer, link: number) => {

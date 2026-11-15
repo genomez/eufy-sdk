@@ -770,6 +770,7 @@ export class EufyMega extends EventEmitter {
     this.prewarmEvents = new Set(opts.prewarmEvents ?? []);
     this.prewarmTiers = new Set(opts.prewarmTiers ?? DEFAULT_PREWARM_TIERS);
     this.mega = new MegaHttpClient(opts);
+    this.deviceParamRevisionScope = JSON.stringify([this.realtimeEpoch, this.mega.auth?.userId ?? null]);
     if (opts.storedSnapshotCache !== false) {
       this.storedImages = new StoredImageCache(
         async (url, deviceKey) => {
@@ -4496,6 +4497,7 @@ export class EufyMega extends EventEmitter {
 
   /** Share composition ownership across fresh handles for the same device. */
   private parameterWritesFor(sn: string): ParameterWrites {
+    this.deviceRevisions(sn);
     let writes = this.parameterWrites.get(sn);
     if (!writes) this.parameterWrites.set(sn, (writes = new ParameterWrites()));
     return writes;

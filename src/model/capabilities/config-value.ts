@@ -2,9 +2,14 @@ import type { Command } from "../../core/contracts.js";
 import type { CommandContext } from "./types.js";
 
 /** Compose against the current report or acknowledged predecessor, serialized at dispatch. */
-export function parameterCommand(param: number, ctx: CommandContext, build: (raw: unknown) => Command): Command {
+export function parameterCommand(
+  param: number,
+  ctx: CommandContext,
+  build: (raw: unknown) => Command,
+  fields: readonly string[],
+): Command {
   const read = () => ctx.readParameter?.(param);
-  return ctx.parameterWrites?.command(param, read, build) ?? build(read());
+  return ctx.parameterWrites?.command(param, read, build, fields) ?? build(read());
 }
 
 /** Parse a reported object, JSON text, or at most two base64 wrappers, without retaining malformed input. */

@@ -254,31 +254,36 @@ function rtcFloodlight(ctx: import("./types.js").AvailabilityContext): boolean {
 
 /** Replace only existing requested fields, preserving every other reported setting verbatim. */
 function lightConfigCommand(param: number, patch: Record<string, unknown>, ctx: CommandContext): Command {
-  return parameterCommand(param, ctx, (raw) => {
-    const cfg = configObject(raw);
-    if (
-      Object.entries(patch).some(
-        ([key, value]) =>
-          ["enable", "brightness", "mode", "time"].includes(key) &&
-          (typeof value !== "number" ||
-            !Number.isInteger(value) ||
-            value < 0 ||
-            (key === "enable" && value > 1) ||
-            (key === "brightness" && (value < 1 || value > 100)) ||
-            (key === "time" && value < 1) ||
-            (key === "mode" && value > 255)),
+  return parameterCommand(
+    param,
+    ctx,
+    (raw) => {
+      const cfg = configObject(raw);
+      if (
+        Object.entries(patch).some(
+          ([key, value]) =>
+            ["enable", "brightness", "mode", "time"].includes(key) &&
+            (typeof value !== "number" ||
+              !Number.isInteger(value) ||
+              value < 0 ||
+              (key === "enable" && value > 1) ||
+              (key === "brightness" && (value < 1 || value > 100)) ||
+              (key === "time" && value < 1) ||
+              (key === "mode" && value > 255)),
+        )
       )
-    )
-      throw new RangeError("Invalid light setting value");
-    if (
-      !cfg ||
-      Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)) ||
-      !Array.isArray(cfg.schedule) ||
-      (param === 1422 && ["enable", "brightness", "mode", "time"].some((key) => typeof cfg[key] !== "number"))
-    )
-      throw new Error("Light setting requires a valid reported full config with the requested fields");
-    return setPayload(param, { ...cfg, ...patch }, ctx, 0);
-  });
+        throw new RangeError("Invalid light setting value");
+      if (
+        !cfg ||
+        Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)) ||
+        !Array.isArray(cfg.schedule) ||
+        (param === 1422 && ["enable", "brightness", "mode", "time"].some((key) => typeof cfg[key] !== "number"))
+      )
+        throw new Error("Light setting requires a valid reported full config with the requested fields");
+      return setPayload(param, { ...cfg, ...patch }, ctx, 0);
+    },
+    Object.keys(patch),
+  );
 }
 
 /** Read only a reported finite numeric field from a composite light configuration. */
