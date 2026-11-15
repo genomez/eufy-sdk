@@ -819,7 +819,13 @@ export const CAMERA_MEMBERS = {
     ...accepts<RecordingQualityName | "720P" | "1080P" | "2K" | "3K" | "4K" | "Auto">(),
     write: (v, ctx) => {
       const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
-      const q = resolveRecordingQualityTier(v, t9000 ? t9000RecordingQualityTiers(ctx.model) : RECORDING_QUALITY_TIERS);
+      const tiers = t9000 ? t9000RecordingQualityTiers(ctx.model) : RECORDING_QUALITY_TIERS;
+      let q = resolveRecordingQualityTier(v, tiers);
+      // Base rank names (e.g. "Max") stay accepted on T9000 when their tier exists for this model.
+      if (q == null && t9000 && typeof v === "string" && !/^\d+$/.test(v.trim())) {
+        const base = resolveRecordingQualityValue(v);
+        if (base != null && tiers[base] != null) q = base;
+      }
       if (q != null && t9000) {
         return parameterCommand(
           CAMERA_CMD.RECORDING_QUALITY_SET,

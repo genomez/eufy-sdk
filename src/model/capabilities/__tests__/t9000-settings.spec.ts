@@ -5,6 +5,8 @@ import type { CommandContext } from "../types.js";
 import type { CameraActions } from "../camera.js";
 import type { LightActions } from "../light.js";
 import { Device } from "../../device.js";
+import { memberWrite } from "../members.js";
+import { BATTERY_MEMBERS } from "../battery.js";
 
 const ctx: CommandContext = {
   codec: "camera",
@@ -120,6 +122,22 @@ describe("T9000 capture settings", () => {
     expect(
       bind<CameraActions>("camera", context, { read: () => ({ value: encode(unknown) }) }).acts.recordingQuality,
     ).toBeUndefined();
+  });
+  it.each([
+    ["T8416", 3],
+    ["T8170", 3],
+    ["T8425", 3],
+  ] as const)("keeps accepting the base rank name Max on %s", (model, tier) => {
+    const context = { ...ctx, model, readParameter: () => encode(config) };
+    const command = buildCommand("recordingQuality", "Max", context);
+    if (command?.kind !== "raw-text") throw new Error("Missing raw-text route");
+    expect(JSON.parse(Buffer.from(command.text, "base64").toString()).mode_0.quality).toBe(tier);
+  });
+  it("leaves dynamic members without decodedValues on their existing write checks", () => {
+    // workingMode publishes a per-model set but never narrowed writes; any index >= 0 is still sent.
+    for (const model of ["T8170", "T8114"]) {
+      expect(() => memberWrite("workingMode", BATTERY_MEMBERS.workingMode, 3, { ...ctx, model })).not.toThrow();
+    }
   });
   it.each(["T8425", "T8426", "T8171", "T8134", "T9999"])("does not extend the recording domain on %s", (model) => {
     const context = { ...ctx, model, readParameter: () => config };

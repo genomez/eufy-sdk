@@ -702,7 +702,8 @@ export function memberWrite(
   ctx: CommandContext,
 ): Command {
   const { values, dynamic } = resolvedEnum(m, ctx);
-  if (dynamic) m = { ...m, enumValues: values, decodedValues: Object.keys(values!).map(Number) };
+  // Only members that publish decodedValues narrow writes to their per-device set; others keep their checks.
+  if (dynamic && m.decodedValues) m = { ...m, enumValues: values, decodedValues: Object.keys(values!).map(Number) };
   m = { ...m, ...numericRange(m, ctx) };
   if (!inDomain(m, value)) throw new Error(rejection(name, m, value));
   const cmd = m.write?.(value, ctx);
@@ -825,7 +826,11 @@ function describeWrite(name: string, m: ValueMember, reported: boolean, ctx: Ava
     name,
     kind: m.decodedKind ?? m.kind ?? "text",
     ...numericRange(m, ctx),
-    ...(dynamic ? { values: Object.keys(values!).map(Number) } : m.decodedValues ? { values: m.decodedValues } : {}),
+    ...(dynamic && m.decodedValues
+      ? { values: Object.keys(values!).map(Number) }
+      : m.decodedValues
+        ? { values: m.decodedValues }
+        : {}),
   };
   return {
     form: stateful ? "stateful" : "momentary",
