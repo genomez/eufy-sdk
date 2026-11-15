@@ -50,6 +50,8 @@ function fixture(stationModel = "T9000", model = "T8425", reported: Record<numbe
   };
   const internal = app as unknown as {
     registry: DeviceRegistry;
+    reconcileStationContexts(): void;
+    applyRealtimeState(sn: string, params: Record<number, string>): void;
     commandSinkFor(
       sn: string,
       invocation?: { receipt?: CommandReceipt },
@@ -87,6 +89,36 @@ async function expectColdSettings(device: Device, sent: Command[]) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("station context on the first retained report", () => {
+  it.each(["late-station", "changed-parent"])("refreshes all held contexts after %s", async (change) => {
+    const f = fixture("T9000", "T8425", { ...params, 1277: "1" });
+    const roster = [...f.internal.registry.list()];
+    if (change === "late-station") vi.mocked(f.internal.registry.list).mockReturnValue([f.camera]);
+    const held = [await f.app.getDevice(f.camera.sn), await f.app.getDevice(f.camera.sn)];
+    if (change === "changed-parent") {
+      f.camera.stationSn = "fixture-new-station";
+      roster[1] = { ...roster[1]!, sn: f.camera.stationSn, stationSn: f.camera.stationSn };
+    }
+    Object.assign(f.internal.registry, { devices: roster });
+    vi.mocked(f.internal.registry.list).mockReturnValue(roster);
+    f.internal.reconcileStationContexts();
+    for (const device of held) {
+      await device.camera!()!.setStatusLed!(true);
+      expect(device.light!()!.setMotionLightDuration).toBeTypeOf("function");
+    }
+    expect(f.sent).toEqual(held.map(() => expect.objectContaining({ param: 1045, channel: 2 })));
+    const setters = held.map((device) => device.camera!()!.setNightVision!);
+    for (const channel of [undefined, "2", -1, 1.5, 255, NaN, Infinity, "duplicate", "missing-station"]) {
+      const unsafe = channel === "missing-station" ? [f.camera] : [...roster];
+      f.camera.raw = { device_type: 47, device_channel: channel === "duplicate" ? 2 : channel };
+      if (channel === "duplicate") unsafe.push({ ...f.camera, sn: "fixture-other-camera" });
+      Object.assign(f.internal.registry, { devices: unsafe });
+      vi.mocked(f.internal.registry.list).mockReturnValue(unsafe);
+      f.internal.reconcileStationContexts();
+      for (const setter of setters) await expect(setter(2)).rejects.toThrow();
+      expect(f.sent).toHaveLength(2);
+    }
+  });
+
   it.each([
     ["aiDetectType", 0],
     ["aiDetectType", 9],
@@ -248,6 +280,51 @@ describe("station context on the first retained report", () => {
 });
 
 describe("serialized composite writes through held and fresh handles", () => {
+  it.each([1421, 1422, 2731])("uses the latest report through a superseded handle for %s", async (param) => {
+    const f = fixture();
+    const older = await f.app.getDevice(f.camera.sn);
+    const scheduleSetter = older.light!()!.setLightSchedule!;
+    const retained =
+      param === 1421
+        ? () => scheduleSetter("[]")
+        : param === 1422
+          ? older.light!()!.setMotionLightDuration!.bind(undefined, 45)
+          : older.camera!()!.setRecordingQuality!.bind(undefined, 1);
+    const fresh = await f.app.getDevice(f.camera.sn);
+    const latest =
+      param === 1421
+        ? { ...schedule, retained: "latest" }
+        : param === 1422
+          ? { ...motion, brightness: 90 }
+          : { ...capture, mode_1: { quality: 3, audio: 1 } };
+    f.internal.applyRealtimeState(f.camera.sn, { [param]: JSON.stringify(latest) });
+    expect(older.readRawParameter(param)).toBe(params[param as keyof typeof params]);
+    expect(fresh.readRawParameter(param)).toBe(JSON.stringify(latest));
+    if (param === 1422) await fresh.light!()!.setMotionLightEnabled!(false);
+    await retained();
+    const command = f.sent.at(-1)!;
+    const actual = command.kind === "raw-text" ? JSON.parse(Buffer.from(command.text, "base64").toString()) : command;
+    expect(actual).toMatchObject(
+      param === 2731
+        ? { ...latest, mode_0: { quality: 1 } }
+        : { payload: { ...latest, ...(param === 1421 ? { schedule: [] } : { time: 45, enable: 0 }) } },
+    );
+  });
+
+  it("keeps the authoritative snapshot after the newest handle is collected", async () => {
+    const f = fixture();
+    const older = await f.app.getDevice(f.camera.sn);
+    f.record.params = { ...params, 1422: JSON.stringify({ ...motion, brightness: 90 }) };
+    await f.app.getDevice(f.camera.sn);
+    const internals = f.app as unknown as { liveDevices: Map<string, WeakRef<Device>> };
+    internals.liveDevices.set(f.camera.sn, { deref: () => undefined } as WeakRef<Device>);
+    await older.light!()!.setMotionLightDuration!(45);
+    expect(f.sent[0]).toMatchObject({ payload: { ...motion, brightness: 90, time: 45 } });
+    const fresh = await f.app.getDevice(f.camera.sn);
+    await fresh.light!()!.setMotionLightDuration!(45);
+    expect(f.sent[1]).toMatchObject({ payload: { ...motion, brightness: 90, time: 45 } });
+  });
+
   it("preserves prior ACKed fields across concurrent edits and fresh handles without changing observed reads", async () => {
     const f = fixture();
     const first = await f.app.getDevice(f.camera.sn);

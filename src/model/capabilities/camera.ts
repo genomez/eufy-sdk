@@ -255,7 +255,7 @@ const T9000_T8170_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
 };
 
 /** Resolution labels for a T9000-attached camera's recording tiers. */
-function t9000RecordingQualityTiers(model: string | undefined): Readonly<Record<number, string>> {
+export function t9000RecordingQualityTiers(model: string | undefined): Readonly<Record<number, string>> {
   const family = model?.trim().toUpperCase();
   if (family?.startsWith("T8416")) return T9000_T8416_RECORDING_QUALITY_TIERS;
   if (family?.startsWith("T8170")) return T9000_T8170_RECORDING_QUALITY_TIERS;

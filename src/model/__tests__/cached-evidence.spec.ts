@@ -1265,4 +1265,38 @@ describe("held recording-quality shape", () => {
       decoderDecision: "would-accept-numeric-tier",
     });
   });
+
+  it.each([
+    ["T8170", 0],
+    ["T8416", 4],
+    ["T8425", 3],
+  ] as const)("uses the %s tier table for cached shape diagnostics", (model, tier) => {
+    for (const stationModel of ["T9000", "T8030"]) {
+      for (const value of [tier, String(tier), -1, 5]) {
+        const device = shaped({ mode_0: { quality: value } }, model);
+        device.setStationContext({ stationModel });
+        const inDomain = (stationModel === "T9000" || tier === 3) && (value === tier || value === String(tier));
+        const admitted = typeof value === "number" && inDomain;
+        const expected: Partial<CachedParameterShapeEvidence> = {
+          status: "inspected",
+          qualityDomain: inDomain ? "in-domain" : "outside-domain",
+          decoderDecision:
+            typeof value !== "number"
+              ? "would-reject-nonnumeric-quality"
+              : admitted
+                ? "would-accept-numeric-tier"
+                : "would-reject-numeric-tier",
+        };
+        assertShape(device.getCachedParameterShape(2731), expected);
+        expect(device.getPropertyValue("recordingQuality")).toBe(admitted ? tier : undefined);
+        if (stationModel === "T9000") {
+          const spec = internals(device).specByParam.get(2731)!.spec;
+          spec.writable = true;
+          assertShape(device.getCachedParameterShape(2731), expected);
+          spec.enumValues = { ...spec.enumValues };
+          assertShape(device.getCachedParameterShape(2731), { refusal: "projection-binding" });
+        }
+      }
+    }
+  });
 });

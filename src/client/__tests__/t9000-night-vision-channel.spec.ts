@@ -40,6 +40,7 @@ function fixture(model: string, channel: unknown, stationModel = "T9000", duplic
     mega: {},
     parameterWrites: new Map(),
     deviceParamRevisions: new Map(),
+    parameterReadSnapshots: new Map(),
     liveDevices: new Map(),
     realtimeEpoch: 0,
     propertyPreparations: new Set(),

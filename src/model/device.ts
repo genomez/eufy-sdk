@@ -60,7 +60,7 @@ import type { MemberDeps } from "./capabilities/members.js";
 import type { AvailabilityContext } from "./capabilities/types.js";
 import { paramDef, namespaceForCodec, type ParamNamespace } from "./param-namespace.js";
 import { SECURITY_PARAMS } from "./param-dictionary.js";
-import { CAMERA, CAMERA_MEMBERS, T9000_RECORDING_QUALITY_TIERS } from "./capabilities/camera.js";
+import { CAMERA, CAMERA_MEMBERS, t9000RecordingQualityTiers } from "./capabilities/camera.js";
 
 /**
  * Decode an encoded wire value (base64-wrapped JSON or a JSON string) to its structured form —
@@ -229,16 +229,34 @@ function shapeMetadataField(record: unknown, key: string): unknown {
 /** The retained member's function identity binds the inspection to the unchanged decoder. */
 const SHAPE_RECORDING_DECODER = CAMERA_MEMBERS.recordingQuality.decode;
 
+/** The retained base tier table is independent of mutable member metadata. */
+const SHAPE_RECORDING_TIERS = CAMERA_MEMBERS.recordingQuality.enumValues;
+
 /** Canonical read metadata is captured from its retained declaration without invoking its callbacks. */
 const SHAPE_RECORDING_METADATA = {
   member: Object.getOwnPropertyDescriptors(CAMERA_MEMBERS.recordingQuality),
   spec: Object.getOwnPropertyDescriptors(CAMERA.properties!.find((spec) => spec.paramType === 2731)!),
-  t9000Spec: Object.getOwnPropertyDescriptors({
-    ...CAMERA.properties!.find((spec) => spec.paramType === 2731)!,
-    kind: "enum",
-    enumValues: T9000_RECORDING_QUALITY_TIERS,
-  }),
-  t9000EnumValues: Object.getOwnPropertyDescriptors(T9000_RECORDING_QUALITY_TIERS),
+  t9000: new Map(
+    [undefined, "T8170", "T8416"].map((model) => {
+      const tiers = t9000RecordingQualityTiers(model);
+      const spec = {
+        ...CAMERA.properties!.find((spec) => spec.paramType === 2731)!,
+        kind: "enum",
+        enumValues: tiers,
+      };
+      return [
+        tiers,
+        {
+          spec: Object.getOwnPropertyDescriptors(spec),
+          readOnlySpec: Object.getOwnPropertyDescriptors({
+            ...spec,
+            writable: false,
+          }),
+          enumValues: Object.getOwnPropertyDescriptors(tiers),
+        },
+      ];
+    }),
+  ),
   decodedValues: Object.getOwnPropertyDescriptors(CAMERA_MEMBERS.recordingQuality.decodedValues),
   enumValues: Object.getOwnPropertyDescriptors(CAMERA_MEMBERS.recordingQuality.enumValues),
 };
@@ -580,7 +598,7 @@ export class Device {
       get channel() {
         return currentChannel ? currentChannel() : fallbackChannel;
       },
-      readParameter: this.readRawParameter,
+      readParameter: ctx.readParameter ?? this.readRawParameter,
       parameterWrites: ctx.parameterWrites ?? this.parameterWrites,
       codec: this.codec,
       model: this.recordFacts.model,
@@ -981,11 +999,13 @@ export class Device {
       result.qualityKind = shapeKind(quality.value);
       const numeric = typeof quality.value === "number" || result.qualityKind === "numeric-string";
       const number = numeric ? Number(quality.value) : undefined;
-      result.qualityDomain = numeric
-        ? number === 1 || number === 2 || number === 3
-          ? "in-domain"
-          : "outside-domain"
-        : "not-numeric";
+      const tiers = isStation9000({
+        deviceType: this.stationContext?.stationDeviceType,
+        model: this.stationContext?.stationModel,
+      })
+        ? t9000RecordingQualityTiers(this.recordFacts.model)
+        : SHAPE_RECORDING_TIERS;
+      result.qualityDomain = numeric ? (Object.hasOwn(tiers, number!) ? "in-domain" : "outside-domain") : "not-numeric";
       result.decoderDecision =
         typeof quality.value === "number"
           ? result.qualityDomain === "in-domain"
@@ -1008,10 +1028,19 @@ export class Device {
       const binding = this.specByParam.get(2731);
       if (binding === undefined) return;
       const spec = shapeMetadataField(binding, "spec");
+      const tiers = isStation9000({
+        deviceType: this.stationContext?.stationDeviceType,
+        model: this.stationContext?.stationModel,
+      })
+        ? t9000RecordingQualityTiers(this.recordFacts.model)
+        : SHAPE_RECORDING_TIERS;
+      const metadata = SHAPE_RECORDING_METADATA.t9000.get(tiers);
       guardShapeMetadata(
         spec,
-        shapeMetadataField(spec, "enumValues") === T9000_RECORDING_QUALITY_TIERS
-          ? SHAPE_RECORDING_METADATA.t9000Spec
+        metadata
+          ? shapeMetadataField(spec, "writable") === false
+            ? metadata.readOnlySpec
+            : metadata.spec
           : SHAPE_RECORDING_METADATA.spec,
       );
       if (
@@ -1029,7 +1058,7 @@ export class Device {
       guardShapeMetadata(member, SHAPE_RECORDING_METADATA.member);
       guardShapeMetadata(shapeMetadataField(member, "decodedValues"), SHAPE_RECORDING_METADATA.decodedValues, true);
       guardShapeMetadata(shapeMetadataField(member, "enumValues"), SHAPE_RECORDING_METADATA.enumValues);
-      guardShapeMetadata(T9000_RECORDING_QUALITY_TIERS, SHAPE_RECORDING_METADATA.t9000EnumValues);
+      if (metadata) guardShapeMetadata(tiers, metadata.enumValues);
       if (
         shapeMetadataField(member, "param") !== 2731 ||
         shapeMetadataField(member, "type") !== "string" ||
