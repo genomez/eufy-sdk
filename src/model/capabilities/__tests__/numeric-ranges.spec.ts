@@ -23,8 +23,8 @@ const bounds = (model: string, name: string) => {
 };
 const cases = [
   ["T8170", 10, 120, 5, 60],
-  ["T8171", 5, 120, 5, 60],
-  ["T8134", 5, 120, 5, 60],
+  ["T8171", 10, 120, 5, 60],
+  ["T8134", 10, 120, 5, 60],
   ["T8214", 8, 120, 2, 60],
 ] as const;
 
@@ -70,6 +70,13 @@ function assertInventory(rows: InventoryRow[]) {
       step: undefined,
     });
     const range = cases.find(([candidate]) => candidate === model);
+    if (["T8425", "T8426", "T8416"].includes(model)) {
+      // Mains cameras report clip settings but the app offers no Customize Recording mode for them.
+      expect(byName.recordDuration, model).toBeUndefined();
+      expect(byName.recordInterval, model).toBeUndefined();
+      expect(byName.workingMode === undefined, model).toBe(false);
+      continue;
+    }
     for (const [name, min, max] of [
       ["recordDuration", range?.[1] ?? 0, range?.[2]],
       ["recordInterval", range?.[3] ?? 0, range?.[4]],
@@ -258,4 +265,19 @@ describe("numeric property domains", () => {
       expect(sent).toHaveLength(4);
     },
   );
+});
+
+describe("mains-camera clip settings", () => {
+  it.each(["T8425", "T8426", "T8416", "T8416P00"])("reports but does not offer writes on %s", (model) => {
+    for (const name of ["recordDuration", "recordInterval"]) {
+      const spec = propertiesOf(BATTERY_MEMBERS, context(model)).find((p) => p.name === name);
+      expect(spec, `${model} ${name}`).toBeDefined();
+      expect(spec!.writable, `${model} ${name}`).toBe(false);
+    }
+  });
+  it.each(["T8170", "T8171", "T8134", "T8214"])("keeps clip writes on battery model %s", (model) => {
+    for (const name of ["recordDuration", "recordInterval"]) {
+      expect(propertiesOf(BATTERY_MEMBERS, context(model)).find((p) => p.name === name)?.writable).toBe(true);
+    }
+  });
 });

@@ -251,8 +251,9 @@ function recordingRange(
   if (!model || !["T8170", "T8171", "T8134", "T8214"].includes(model)) return undefined;
   return interval
     ? { min: model === "T8214" ? 2 : 5, max: 60, step: 1 }
-    : // The T8214's Customize Recording slider starts at 8 s in the app (read from Side Door, 14 Nov 2026).
-      { min: model === "T8170" ? 10 : model === "T8214" ? 8 : 5, max: 120, step: 1 };
+    : // Customize Recording clip sliders read in the app on 15 Nov 2026: T8170, T8171 and T8134 start at
+      // 10 s; the T8214 starts at 8 s (owner screenshot). All end at 120 s.
+      { min: model === "T8214" ? 8 : 10, max: 120, step: 1 };
 }
 
 /**
@@ -384,6 +385,8 @@ export const BATTERY_MEMBERS = cellGated({
    */
   recordDuration: {
     available: isCameraCodec,
+    // Mains cameras report a value but have no Customize Recording mode in the app, so it is shown, not set.
+    writeAvailable: notMainsCamera,
     param: BATTERY_PARAM.RECORD_DURATION,
     type: "number",
     unit: "s",
@@ -404,6 +407,8 @@ export const BATTERY_MEMBERS = cellGated({
    */
   recordInterval: {
     available: isCameraCodec,
+    // Mains cameras report a value but have no Customize Recording mode in the app, so it is shown, not set.
+    writeAvailable: notMainsCamera,
     param: BATTERY_PARAM.RECORD_INTERVAL,
     type: "number",
     unit: "s",
