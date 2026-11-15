@@ -1,7 +1,7 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-16. */
 import { asBool, coerceEnumValue } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
-import { configObject, parameterCommand } from "./config-value.js";
+import { captureConfig, configObject, parameterCommand } from "./config-value.js";
 import { isIndoorCamera, isIndoorCamMini, isIndoorPanTiltS350, isStation9000 } from "../device-family.js";
 import { setScalar, setPayload, setJson, hasCapability } from "./access.js";
 import { cameraPowerTier } from "./battery.js";
@@ -9,25 +9,6 @@ import { AUDIO_CMD } from "./audio.js";
 import { accepts, propertiesOf, provided, type Members, type Surface, type MemberDeps } from "./members.js";
 import type { CapabilityModule, CapabilityActions, CommandContext, AvailabilityContext } from "./types.js";
 import { CameraDisabledError, type Command, type MediaProvider } from "../../core/contracts.js";
-
-/** Full reported capture configuration required for a safe primary-quality edit. */
-function captureConfig(raw: unknown): Record<string, unknown> | undefined {
-  const cfg = configObject(raw);
-  const primary = cfg?.mode_0;
-  const secondary = cfg?.mode_1;
-  return cfg &&
-    Number.isInteger(cfg.cur_mode) &&
-    primary &&
-    typeof primary === "object" &&
-    !Array.isArray(primary) &&
-    secondary &&
-    typeof secondary === "object" &&
-    !Array.isArray(secondary) &&
-    Number.isInteger((primary as Record<string, unknown>).quality) &&
-    Number.isInteger((secondary as Record<string, unknown>).quality)
-    ? cfg
-    : undefined;
-}
 
 /**
  * The P2P **feature-command ids** this camera capability drives (direct-binary switches + `1350`

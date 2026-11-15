@@ -34,3 +34,39 @@ export function configObject(raw: unknown): Record<string, unknown> | undefined 
   }
   return undefined;
 }
+
+/** Full reported capture configuration required for a safe primary-quality edit. */
+export function captureConfig(raw: unknown): Record<string, unknown> | undefined {
+  const cfg = configObject(raw);
+  const primary = cfg?.mode_0;
+  const secondary = cfg?.mode_1;
+  return cfg &&
+    Number.isInteger(cfg.cur_mode) &&
+    primary &&
+    typeof primary === "object" &&
+    !Array.isArray(primary) &&
+    secondary &&
+    typeof secondary === "object" &&
+    !Array.isArray(secondary) &&
+    Number.isInteger((primary as Record<string, unknown>).quality) &&
+    Number.isInteger((secondary as Record<string, unknown>).quality)
+    ? cfg
+    : undefined;
+}
+
+/** Full scheduling configuration, with numeric motion fields when required. */
+function lightConfig(raw: unknown, motion: boolean): Record<string, unknown> | undefined {
+  const cfg = configObject(raw);
+  return cfg &&
+    Array.isArray(cfg.schedule) &&
+    (!motion || ["enable", "brightness", "mode", "time"].every((key) => typeof cfg[key] === "number"))
+    ? cfg
+    : undefined;
+}
+
+/** Composite parameter validators shared by write builders and cloud-report replacement. */
+export const compositeConfigs: ReadonlyMap<number, (raw: unknown) => Record<string, unknown> | undefined> = new Map([
+  [2731, captureConfig],
+  [1421, (raw) => lightConfig(raw, false)],
+  [1422, (raw) => lightConfig(raw, true)],
+]);

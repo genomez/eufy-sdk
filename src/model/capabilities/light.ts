@@ -1,6 +1,6 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-16. */
 import { dispatchParameterCommand } from "../parameter-writes.js";
-import { configObject, parameterCommand } from "./config-value.js";
+import { compositeConfigs, configObject, parameterCommand } from "./config-value.js";
 import { asBool, clamp } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
 import { isFloodLight, isStation9000, WALL_LIGHT_TYPES } from "../device-family.js";
@@ -258,7 +258,7 @@ function lightConfigCommand(param: number, patch: Record<string, unknown>, ctx: 
     param,
     ctx,
     (raw) => {
-      const cfg = configObject(raw);
+      const cfg = compositeConfigs.get(param)?.(raw);
       if (
         Object.entries(patch).some(
           ([key, value]) =>
@@ -273,12 +273,7 @@ function lightConfigCommand(param: number, patch: Record<string, unknown>, ctx: 
         )
       )
         throw new RangeError("Invalid light setting value");
-      if (
-        !cfg ||
-        Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)) ||
-        !Array.isArray(cfg.schedule) ||
-        (param === 1422 && ["enable", "brightness", "mode", "time"].some((key) => typeof cfg[key] !== "number"))
-      )
+      if (!cfg || Object.keys(patch).some((key) => !Object.hasOwn(cfg, key)))
         throw new Error("Light setting requires a valid reported full config with the requested fields");
       return setPayload(param, { ...cfg, ...patch }, ctx, 0);
     },

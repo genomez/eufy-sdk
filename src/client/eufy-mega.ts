@@ -1,4 +1,5 @@
 import { ParameterWrites, dispatchParameterCommand } from "../model/parameter-writes.js";
+import { compositeConfigs } from "../model/capabilities/config-value.js";
 import { GuardConfirmationOwner, type GuardOperation } from "./guard-confirmation.js";
 import { guardModeRequest } from "../model/capabilities/arming.js";
 import { StateEvidenceOwner, type EvidenceIngress } from "./state-evidence.js";
@@ -3470,7 +3471,10 @@ export class EufyMega extends EventEmitter {
       if (epoch !== this.realtimeEpoch) return;
       const params = diff.params.filter((change) => {
         const device = this.liveDevices.get(change.deviceSn)?.deref();
-        return !device || (this.realtimeParamIds.get(device)?.get(change.paramType) ?? 0) <= revision;
+        return (
+          (!device || (this.realtimeParamIds.get(device)?.get(change.paramType) ?? 0) <= revision) &&
+          !this.retainCompositeReport(change)
+        );
       });
       const reconciled = this.reconcilePolledReads(params);
       for (const dev of diff.added) this.emit("deviceAdded", dev);
@@ -3600,12 +3604,14 @@ export class EufyMega extends EventEmitter {
    * ({@link DeviceRegistry.retireRealtimeParams}). The report outranks the cloud only while it is the
    * fresher half, and a diff on that id is the cloud stating a transition of its own — so left in place
    * the report would outrank it forever, and the next join of the two halves would revert this pass's
-   * value and announce the revert. Retired for EVERY device the diff touched, not only a live one: the
+   * value and announce the revert. A composite report is retained when the cloud supplies no valid
+   * replacement config. Retired for EVERY device the diff touched, not only a live one: the
    * join also feeds the `Device` a later {@link getDevice} builds, which no live entry exists for yet.
    */
   private applyPolledParams(changes: readonly ParamChange[]): void {
     const byDevice = new Map<string, RawParams>();
     for (const change of changes) {
+      if (this.retainCompositeReport(change)) continue;
       const params = byDevice.get(change.deviceSn) ?? {};
       params[change.paramType] = change.to;
       byDevice.set(change.deviceSn, params);
@@ -3621,6 +3627,16 @@ export class EufyMega extends EventEmitter {
       }
     }
     this.finishShadow(shadow);
+  }
+
+  /** A non-config cloud value cannot replace a valid composite in the live or joined raw reports. */
+  private retainCompositeReport(change: ParamChange): boolean {
+    const parse = compositeConfigs.get(change.paramType);
+    if (!parse || parse(change.to)) return false;
+    const live = this.liveDevices.get(change.deviceSn)?.deref()?.readRawParameter(change.paramType);
+    return (
+      parse(live) !== undefined || parse(this.registry.knownParam(change.deviceSn, change.paramType)) !== undefined
+    );
   }
 
   /**
@@ -4597,7 +4613,7 @@ export class EufyMega extends EventEmitter {
       ...this.parentStationContext(dev),
       readParameter: (param) => {
         const device = this.liveDevices.get(sn)?.deref();
-        return device ? device.readRawParameter(param) : (rec.dpParams?.[param] ?? rec.params[param]);
+        return device?.readRawParameter(param) ?? rec.dpParams?.[param] ?? rec.params[param];
       },
       parameterWrites: this.parameterWritesFor(sn),
       dpCatalog: resolved.codec === "vacuum" || resolved.codec === "mower" ? dpCatalog : undefined,
