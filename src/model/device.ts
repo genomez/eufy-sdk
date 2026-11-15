@@ -15,6 +15,7 @@
  */
 
 import { ParameterWrites } from "./parameter-writes.js";
+import { isHomeBase, isStation9000 } from "./device-family.js";
 import type {
   Capability,
   CachedDeviceEvidence,
@@ -753,7 +754,12 @@ export class Device {
     return this.properties.map((spec) => scalarPropertySpec(this.capabilities, spec, this.propertyReadContext));
   }
 
-  /** Installed write-only value controls, without executing setters or reads. */
+  /** Whether the station has a supported reboot route. */
+  get canReboot(): boolean {
+    return isHomeBase(this.recordFacts) && !isStation9000(this.recordFacts);
+  }
+
+  /** Reviewed installed write-only value controls, without executing setters or reads. @internal */
   get writeOnlySettings(): readonly PropertySpec[] {
     return describeWriteOnlySettings(this.actionMap, this.propertyReadContext);
   }

@@ -22,6 +22,10 @@ describe("reviewed topology gates", () => {
       const ctx = context(model);
       const spec = mergeProperties(["light"], ctx).find((p) => p.name === "light");
       expect(spec?.writable).toBe(false);
+      const actions = buildActions(["light"], { ctx, sink: { dispatch: async () => {} }, read: () => undefined });
+      expect(actions.light?.on).toBeUndefined();
+      expect(actions.light?.off).toBeUndefined();
+      expect(actions.light?.set).toBeUndefined();
       expect(buildCommand("light", true, ctx)).toBeUndefined();
     }
     expect(mergeProperties(["light"], context("T8134", "T8030")).find((p) => p.name === "light")?.writable).toBe(true);
@@ -86,5 +90,58 @@ describe("reviewed topology gates", () => {
       .find((r) => r.property === "ringtoneVolume");
     expect(read).toMatchObject({ writable: false, min: 0, max: 100 });
     expect(device.writeOnlySettings.find((p) => p.name === "ringtoneVolume")).toBeDefined();
+  });
+});
+
+describe("reviewed write-only discovery boundaries", () => {
+  it.each(["T9000", "T9000-family"])("discovers and validates model-only prompt volume on %s", async (model) => {
+    const device = Device.fromRecord("fixture-station", { model, params: {} });
+    const sent: Command[] = [];
+    device.bindActions(
+      { codec: "station", model, channel: 0, paramIds: new Set() },
+      {
+        dispatch: async (command) => {
+          sent.push(command);
+        },
+      },
+    );
+    expect(device.writeOnlySettings).toEqual([
+      expect.objectContaining({ name: "promptVolume", paramType: 1292, step: 1 }),
+    ]);
+    for (const value of [-1, 0.5, 50.5, 101, NaN, Infinity]) {
+      await expect(device.audio!()!.setPromptVolume!(value)).rejects.toThrow();
+    }
+    expect(sent).toEqual([]);
+    await device.audio!()!.setPromptVolume!(50);
+    expect(sent).toEqual([expect.objectContaining({ cmd: 1292, payload: { value: 50 }, mValue3: 0 })]);
+  });
+  it.each(["T8030", "T9000"])("does not discover unrelated controls on %s", (stationModel) => {
+    for (const model of ["T8214", "T8425"]) {
+      const ctx = context(model, stationModel, model === "T8214");
+      const actions = buildActions(["audio", "light", "siren"], {
+        ctx,
+        sink: { dispatch: async () => {} },
+        read: () => undefined,
+      });
+      expect(describeWriteOnlySettings(actions, ctx).map((s) => [s.name, s.paramType])).toEqual(
+        stationModel === "T9000" && model === "T8214" ? [["ringtoneVolume", 1708]] : [],
+      );
+    }
+    const ctx: CommandContext = {
+      codec: "station",
+      model: stationModel,
+      deviceType: 18,
+      channel: 0,
+      paramIds: new Set(),
+      capabilities: new Set(["audio", "siren"]),
+    };
+    const actions = buildActions(["audio", "siren"], {
+      ctx,
+      sink: { dispatch: async () => {} },
+      read: () => undefined,
+    });
+    expect(describeWriteOnlySettings(actions, ctx).map((s) => s.name)).toEqual(
+      stationModel === "T9000" ? ["promptVolume"] : [],
+    );
   });
 });

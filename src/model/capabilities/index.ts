@@ -930,6 +930,7 @@ export function describeWriteOnlySettings(bound: Partial<DeviceActionMap>, ctx: 
     const descriptors = Object.getOwnPropertyDescriptors(object);
     return Object.entries(module.members ?? {}).flatMap(([name, member]) => {
       if (!("type" in member) || !member.writeOnly || member.param === undefined) return [];
+      if (member.describeWriteOnly?.(ctx) !== true) return [];
       const setter = member.writeAs ?? `set${name[0].toUpperCase()}${name.slice(1)}`;
       if (typeof descriptors[setter]?.value !== "function") return [];
       return [

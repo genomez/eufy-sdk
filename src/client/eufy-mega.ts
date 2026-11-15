@@ -157,7 +157,7 @@ import {
   type DeviceInspection,
   type RawParams,
 } from "../model/index.js";
-import { isHomeBase } from "../model/device-family.js";
+import { isHomeBase, isStation9000 } from "../model/device-family.js";
 import { paramDef, namespaceForCodec } from "../model/param-namespace.js";
 import { DeviceRegistry, type DeviceRecord, type ParamChange } from "./device-registry.js";
 import type {
@@ -4463,12 +4463,13 @@ export class EufyMega extends EventEmitter {
    * so everything behind it is briefly offline. Verified on real hardware.
    */
   async reboot(sn: string): Promise<void> {
+    const device = this.registry.require(sn);
+    if (isStation9000({ deviceType: cachedDeviceType(device), model: device.model })) {
+      throw new Error("reboot: unsupported on T9000; no RTC reboot route is available");
+    }
     const ctx = await this.commandContext(sn);
     if (!isHomeBase({ deviceType: ctx.deviceType, model: ctx.model })) {
-      throw new Error(
-        `reboot: ${sn} is not a HomeBase (deviceType ${ctx.deviceType ?? "?"}, model ${ctx.model ?? "?"}) — ` +
-          `restart is a hub-only operation`,
-      );
+      throw new Error("reboot: restart is a HomeBase-only operation");
     }
     await this.p2p.rebootStation(sn);
   }

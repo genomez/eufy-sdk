@@ -150,6 +150,8 @@ export const AUDIO_MEMBERS = {
     unit: "%",
     kind: "percent",
     writeOnly: true,
+    describeWriteOnly: (ctx) =>
+      /^T8214/i.test(ctx.model ?? "") && isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }),
     provenance: "verified",
     available: (ctx: AvailabilityContext) => hasCapability(ctx, "doorbell"),
     min: 0,
@@ -164,10 +166,12 @@ export const AUDIO_MEMBERS = {
     unit: "%",
     kind: "percent",
     writeOnly: true,
+    describeWriteOnly: isStation9000,
     provenance: "verified",
-    available: isHomeBase,
+    available: (ctx: AvailabilityContext) => isHomeBase(ctx) || isStation9000(ctx),
     min: 0,
     max: 100,
+    step: 1,
     description: "HomeBase voice-prompt volume 0..100 (1292 APP_CMD_SET_PROMPT_VOLUME). Verified audible on a T8030.",
     write: (v, ctx) =>
       setPayload(AUDIO_CMD.HUB_PROMPT_VOLUME, { value: Number(v) }, ctx, isStation9000(ctx) ? 0 : undefined),
@@ -188,5 +192,6 @@ export const AUDIO: CapabilityModule = {
   detection: {
     evidenceParams: [AUDIO_CMD.AUDIO_MICROPHONE, AUDIO_CMD.AUDIO_SPEAKER],
     deviceTypes: [...HOMEBASE_TYPES],
+    detect: (rec) => isStation9000(rec),
   },
 };

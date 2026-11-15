@@ -48,13 +48,13 @@ RTC carries the existing `set-json` / `set-payload` routes (1700 / 1350), includ
 
 Unlisted new scalar/text routes have no setter: this includes anti-theft 1015, RTSP publication 1145 (including publish/withdraw aliases), alarm volume 1235, working mode 1246, and color temperature 1410. No siren/alarm parameter is admitted by this new allowlist. Existing JSON alarm/prompt routes retain their prior behavior. Admission applies only to RTC portal kinds; ff09, MQTT-DP, and AIOT-DP commands retain their independent routing. Raw text is rejected by P2P. Direct-binary bodies are 136 bytes; station-scalar bodies are 132 bytes. Attached scalar bodies use the reported device channel, while station commands use 255.
 
-The gate runs after capability routing, applies to described setters and generic write intents, and preserves getter evidence. It removes `camera.setPrivacy` (the unsupported privacy burst). It makes `light.isOn` read-only on families whose switch builder requires int-string: the indoor/outdoor 1080p/2K families, outdoor PT, Cam2/Cam2C/Pro, and Cam3/Cam3C. Their `light.set` setter is absent; undescribed `on`/`off` aliases still refuse through transport admission. T8425's 1700 light switch remains writable. Explicit `p2p-int-string` intents remain unsupported. Value-dependent setters are withheld if either emitted branch is uncarryable. Unprobeable builders retain their explicit runtime refusal; transport admission still runs before send.
+The gate runs after capability routing, applies to described setters and generic write intents, and preserves getter evidence. It removes `camera.setPrivacy` (the unsupported privacy burst). It makes `light.isOn` read-only on families whose switch builder requires int-string: the indoor/outdoor 1080p/2K families, outdoor PT, Cam2/Cam2C/Pro, and Cam3/Cam3C. Their `light.set` setter and `on`/`off` aliases are absent. T8425's 1700 light switch remains writable. Explicit `p2p-int-string` intents remain unsupported. Value-dependent setters are withheld if either emitted branch is uncarryable. Unprobeable builders retain their explicit runtime refusal; transport admission still runs before send.
 
 `motion.setTestMode` remains unsupported for T9000 sensor types; no additional write wire is admitted.
 
 `rtsp.published` remains a retained read on T9000; publication setters and aliases are withheld.
 
-Known string parameters, including 1286, 1718, and 2731, cannot take binary scalar writes. The facade also checks the complete security parameter dictionary for string-valued slots. Dingdong ringtone retains 1350/1718 `{dingdong_ringtone}` with `mValue3: 0`. HomeBase alarm tone 1281 and prompt volume 1292 retain their existing 1350/0 routes. Motion sensitivity 1276 retains the device channel in its JSON body.
+Known string parameters, including 1286, 1718, and 2731, cannot take binary scalar writes. The facade also checks the complete security parameter dictionary for string-valued slots. Dingdong ringtone selection (1718) is withheld on T9000; other stations retain their existing envelope. HomeBase alarm tone 1281 and prompt volume 1292 retain their existing 1350/0 routes. Motion sensitivity 1276 retains the device channel in its JSON body.
 
 Receipts and command diagnostics contain numeric headers and finite outcomes, without parameter payloads or identities. RTC connection logs omit station identifiers and candidate exception text. Location fields are preserved in config bodies and are never included in settings diagnostics.
 
@@ -110,3 +110,7 @@ and is assigned to both T8425 and T8426. This establishes metadata bounds, not a
 every intermediate second. The audited reported duration, 180 seconds, is within those bounds.
 No model-specific clip or interval domain was added for T8425, T8426 or T8416: their applicable
 upstream entries do not establish it, and unrelated floodlight/battery defaults are insufficient.
+
+Night vision (1277) uses the uniquely resolved attached-device channel in both the T9000 portal header and payload. Missing, invalid or duplicate channel evidence withholds its setter. Other stations retain outer channel zero. The payload-setter audit found no other remaining attached-device outer-channel-zero override; AI detection (1298) already uses the resolved channel. Reboot (1034) is unsupported on T9000 and is rejected before context preparation or transport use. `Device.canReboot` reports this limitation.
+
+Residual: a previously bound device handle can retain stale channel evidence after roster changes. This revision does not rebind held handles; dispatch preparation remains the final target check. No hardware acceptance was performed.

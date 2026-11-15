@@ -215,6 +215,8 @@ export interface ValueMember {
    * write needs. Camera privacy is one of these.
    */
   writeOnly?: true;
+  /** Whether an installed write-only setting has reviewed discovery metadata. @internal */
+  describeWriteOnly?: (ctx: AvailabilityContext) => boolean;
   /**
    * Reported by the device — so it IS in the property schema and reachable through `getProperty` — but
    * given no typed getter, because its value space is not evidenced.

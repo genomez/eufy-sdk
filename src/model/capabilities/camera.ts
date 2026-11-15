@@ -709,19 +709,29 @@ export const CAMERA_MEMBERS = {
    */
   nightVision: {
     param: CAMERA_CMD.NIGHT_VISION_TYPE,
+    writeAvailable: (ctx) =>
+      !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
+      ctx.channelIsUnambiguous === true,
     type: "enum",
     kind: "enum",
     enumValues: { 0: "Off", 1: "Infrared", 2: "Full Color" },
     provenance: "verified",
     description:
       "Night-vision mode (NIGHT_VISION_TYPE 1277): 0 = off, 1 = infrared (B&W), 2 = full colour. " +
-      "✅ wire verified live (T8425 ch3): 1350 SET_PAYLOAD, mChannel 0, {channel:N, night_sion:mode}. " +
+      "✅ wire verified live (T8425 ch3): 1350 SET_PAYLOAD, {channel:N, night_sion:mode}. T9000 uses channel N in the header; other stations use zero. " +
       "Enum labels are best-guess. Some models omit full colour.",
     write: (v, ctx) => {
       const nv = coerceEnumValue(NightVision, v);
       return nv == null
         ? undefined
-        : setPayload(CAMERA_CMD.NIGHT_VISION_TYPE, { channel: ctx.channel, night_sion: nv }, ctx, 0, 0, "auto");
+        : setPayload(
+            CAMERA_CMD.NIGHT_VISION_TYPE,
+            { channel: ctx.channel, night_sion: nv },
+            ctx,
+            0,
+            isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ? ctx.channel : 0,
+            "auto",
+          );
     },
   },
   /**

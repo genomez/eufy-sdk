@@ -4,9 +4,9 @@ import { compositeConfigs, configObject, parameterCommand } from "./config-value
 import { asBool, clamp } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
 import { isFloodLight, isStation9000, WALL_LIGHT_TYPES } from "../device-family.js";
-import { setScalar, setJson, setPayload, describeDevice } from "./access.js";
+import { setScalar, setJson, setPayload } from "./access.js";
 import type { CapabilityModule, CapabilityActions, CommandContext } from "./types.js";
-import { memberWrite, propertiesOf, type Members, type Surface, type MemberDeps } from "./members.js";
+import { memberWrite, propertiesOf, writeRoutable, type Members, type Surface, type MemberDeps } from "./members.js";
 import type { Command } from "../../core/contracts.js";
 
 /** Decode scalar switch reports, including canonical base64 scalars; preserve unknown data as raw. */
@@ -243,7 +243,7 @@ function directBinary(param: number, value: number, ctx: CommandContext): Comman
  */
 function switchFrame(on: boolean, ctx: CommandContext): Command {
   const cmd = switchCommand(on, ctx);
-  if (!cmd) throw new Error(`light: unknown spotlight switch wire format — confirm it [${describeDevice(ctx)}]`);
+  if (!cmd) throw new Error("light: unknown spotlight switch wire format");
   return cmd;
 }
 
@@ -564,8 +564,9 @@ export const LIGHT: CapabilityModule = {
     const dispatchSwitch = async (on: boolean): Promise<void> =>
       sink.dispatch(memberWrite("isOn", LIGHT_MEMBERS.isOn, on, ctx));
     return {
-      on: () => dispatchSwitch(true),
-      off: () => dispatchSwitch(false),
+      ...(writeRoutable(LIGHT_MEMBERS.isOn, ctx)
+        ? { on: () => dispatchSwitch(true), off: () => dispatchSwitch(false) }
+        : {}),
       setAutoSpotlight: (on: boolean, opts?: AutoSpotlightOptions) =>
         dispatchParameterCommand(
           rtcFloodlight(ctx)
