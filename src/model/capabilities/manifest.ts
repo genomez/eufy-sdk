@@ -188,7 +188,9 @@ function readDescriptor(
     kind: m.decodedKind ?? (dynamic ? "enum" : m.kind),
     unit: m.unit,
     ...numericRange(m, ctx),
-    values: m.decodedValues ?? (enumValues && Object.keys(enumValues).map(Number)),
+    values: dynamic
+      ? Object.keys(enumValues!).map(Number)
+      : (m.decodedValues ?? (enumValues && Object.keys(enumValues).map(Number))),
     labels: enumValues && Object.fromEntries(Object.entries(enumValues)),
     writable: typeof descriptors[setter]?.value === "function",
     description: m.description,

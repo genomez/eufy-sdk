@@ -863,7 +863,7 @@ const _setStatusLedOptional: Exact<undefined extends typeof cam.setStatusLed ? t
 const _recordingQualityRead: Exact<typeof cam.recordingQuality, number | undefined> = true;
 const _recordingQualityWrite: Exact<
   Parameters<NonNullable<typeof cam.setRecordingQuality>>[0],
-  RecordingQualityName | "720P" | "1080P" | "2K" | "3K" | number
+  RecordingQualityName | "720P" | "1080P" | "2K" | "3K" | "4K" | "Auto" | number
 > = true;
 
 // An evidence-gated write is OPTIONAL, so a caller is made to check; an ungated one is not.

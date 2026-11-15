@@ -68,16 +68,16 @@ describe("T9000 capture settings", () => {
     const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: encode(config) }) });
     expect(
       describeCapabilities({ camera: acts }, context)[0]!.reads.find((r) => r.accessor === "recordingQuality")?.labels,
-    ).toEqual({ 1: "720P", 2: "1080P", 3: "2K" });
+    ).toEqual({ 1: "720P", 2: "1080P", 3: "2K", 4: "4K" });
     const command = buildCommand("recordingQuality", "2K", context);
     expect(command?.kind).toBe("raw-text");
     if (command?.kind !== "raw-text") throw new Error("Missing raw-text route");
     expect(JSON.parse(Buffer.from(command.text, "base64").toString())).toEqual(config);
-    for (const value of ["3K", "4K", 4]) {
+    for (const value of ["3K", "Auto", 0]) {
       expect(() => buildCommand("recordingQuality", value, context)).toThrow(/valid value/);
     }
   });
-  it.each(["T8425", "T8170", "T8171"])("preserves other T9000 model labels on %s", (model) => {
+  it.each(["T8425", "T8426", "T8171"])("preserves other T9000 model labels on %s", (model) => {
     const context = { ...ctx, model, readParameter: () => config };
     const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: encode(config) }) });
     expect(
@@ -85,6 +85,51 @@ describe("T9000 capture settings", () => {
     ).toEqual({ 1: "720P", 2: "1080P", 3: "3K" });
     expect(() => buildCommand("recordingQuality", "2K", context)).toThrow(/valid value/);
     expect(() => buildCommand("recordingQuality", "Auto", context)).toThrow(/valid value/);
+  });
+  it.each([
+    ["T8416", 4, "4K"],
+    ["T8170", 0, "Auto"],
+  ] as const)("reads and writes the verified extra tier on %s", async (model, tier, label) => {
+    const reported = { ...config, cur_mode: 0, mode_0: { ...config.mode_0, quality: tier } };
+    const context = { ...ctx, model, readParameter: () => encode(config) };
+    const { acts, sent } = bind<CameraActions>("camera", context, { read: () => ({ value: encode(reported) }) });
+    expect(acts.recordingQuality).toBe(tier);
+    const read = describeCapabilities({ camera: acts }, context)[0]!.reads.find(
+      (r) => r.accessor === "recordingQuality",
+    )!;
+    expect(read.values).toEqual(model === "T8416" ? [1, 2, 3, 4] : [0, 1, 2, 3]);
+    expect(read.labels).toEqual(
+      model === "T8416" ? { 1: "720P", 2: "1080P", 3: "2K", 4: "4K" } : { 0: "Auto", 1: "720P", 2: "1080P", 3: "3K" },
+    );
+    for (const value of [tier, String(tier), label]) {
+      const command = buildCommand("recordingQuality", value, context);
+      if (command?.kind !== "raw-text") throw new Error("Missing raw-text route");
+      expect(JSON.parse(Buffer.from(command.text, "base64").toString())).toEqual({
+        ...config,
+        mode_0: { ...config.mode_0, quality: tier },
+      });
+    }
+    for (const value of [tier, label]) {
+      await acts.setRecordingQuality!(value);
+      expect(sent.at(-1)).toEqual(buildCommand("recordingQuality", value, context));
+    }
+    const inactive = { ...reported, cur_mode: 1 };
+    const active = bind<CameraActions>("camera", context, { read: () => ({ value: encode(inactive) }) }).acts;
+    expect(active.recordingQuality).toBe(2);
+    const unknown = { ...reported, mode_0: { quality: 99 } };
+    expect(
+      bind<CameraActions>("camera", context, { read: () => ({ value: encode(unknown) }) }).acts.recordingQuality,
+    ).toBeUndefined();
+  });
+  it.each(["T8425", "T8426", "T8171", "T8134", "T9999"])("does not extend the recording domain on %s", (model) => {
+    const context = { ...ctx, model, readParameter: () => config };
+    for (const tier of [0, 4]) {
+      const reported = { ...config, cur_mode: 0, mode_0: { quality: tier } };
+      expect(
+        bind<CameraActions>("camera", context, { read: () => ({ value: encode(reported) }) }).acts.recordingQuality,
+      ).toBeUndefined();
+      expect(() => buildCommand("recordingQuality", tier, context)).toThrow(/valid value/);
+    }
   });
   it("preserves T8416 labels on other station topologies", () => {
     const context = { ...ctx, model: "T8416", stationModel: "T8030" };

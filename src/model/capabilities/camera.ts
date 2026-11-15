@@ -240,22 +240,30 @@ export const RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
 /** T9000 recording-resolution labels; tier 1 is offered but has not been verified live. */
 export const T9000_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = { 1: "720P", 2: "1080P", 3: "3K" };
 
-/** T8416 recording tiers observed in the app; the 4K raw tier is unverified. */
+/** T8416 recording tiers observed in the app, including Ultra 4K as raw tier 4. */
 const T9000_T8416_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
   1: "720P",
   2: "1080P",
   3: "2K",
+  4: "4K",
+};
+
+/** T8170 recording tiers observed in the app, including Auto as raw tier 0. */
+const T9000_T8170_RECORDING_QUALITY_TIERS: Readonly<Record<number, string>> = {
+  0: "Auto",
+  ...T9000_RECORDING_QUALITY_TIERS,
 };
 
 /** Resolution labels for a T9000-attached camera's recording tiers. */
 function t9000RecordingQualityTiers(model: string | undefined): Readonly<Record<number, string>> {
-  return model?.trim().toUpperCase().startsWith("T8416")
-    ? T9000_T8416_RECORDING_QUALITY_TIERS
-    : T9000_RECORDING_QUALITY_TIERS;
+  const family = model?.trim().toUpperCase();
+  if (family?.startsWith("T8416")) return T9000_T8416_RECORDING_QUALITY_TIERS;
+  if (family?.startsWith("T8170")) return T9000_T8170_RECORDING_QUALITY_TIERS;
+  return T9000_RECORDING_QUALITY_TIERS;
 }
 
 /**
- * Live-view quality names — the recording tiers plus `Auto`, which 2730 offers and 2731 does not: the
+ * Live-view quality names — the default recording tiers plus `Auto`, which 2730 offers: the
  * camera picks a tier from the link instead of being pinned to one.
  */
 export const StreamingQuality = {
@@ -302,25 +310,29 @@ export function resolveRecordingQuality(value: number): string | undefined {
 }
 
 /** Inverse: the raw `quality` tier value for a resolution NAME — or `undefined` if not a known tier. */
-export function resolveRecordingQualityValue(name: string): number | undefined {
-  const hit = Object.entries(RECORDING_QUALITY_TIERS).find(
-    ([, label]) => label.toLowerCase() === name.trim().toLowerCase(),
-  );
+export function resolveRecordingQualityValue(
+  name: string,
+  tiers: Readonly<Record<number, string>> = RECORDING_QUALITY_TIERS,
+): number | undefined {
+  const hit = Object.entries(tiers).find(([, label]) => label.toLowerCase() === name.trim().toLowerCase());
   return hit ? Number(hit[0]) : undefined;
 }
 
 /**
  * Resolve a `setRecordingQuality` argument — a resolution NAME ({@link RecordingQuality}) OR a raw tier — to a
- * valid tier value, else `undefined`. Unlike a bare `Number()`, this rejects a value that isn't a real
- * tier (0, negative, out of range): the write is fire-and-forget, so an out-of-range quality value
+ * valid tier value within the supplied domain (defaulting to the base recording tiers), else `undefined`.
+ * Unlike a bare `Number()`, this rejects a value outside that domain: the write is fire-and-forget, so an out-of-range quality value
  * would look like it worked while doing nothing. A numeric string ("2") is a raw tier; a non-numeric
  * string is looked up as a resolution name; a boolean is not a tier.
  */
-export function resolveRecordingQualityTier(value: number | string | boolean): number | undefined {
+export function resolveRecordingQualityTier(
+  value: number | string | boolean,
+  tiers: Readonly<Record<number, string>> = RECORDING_QUALITY_TIERS,
+): number | undefined {
   if (typeof value === "boolean") return undefined;
-  if (typeof value === "string" && !/^\d+$/.test(value.trim())) return resolveRecordingQualityValue(value);
+  if (typeof value === "string" && !/^\d+$/.test(value.trim())) return resolveRecordingQualityValue(value, tiers);
   const tier = Number(value);
-  return Number.isInteger(tier) && RECORDING_QUALITY_TIERS[tier] != null ? tier : undefined;
+  return Number.isInteger(tier) && tiers[tier] != null ? tier : undefined;
 }
 
 /**
@@ -332,15 +344,18 @@ export function resolveRecordingQualityTier(value: number | string | boolean): n
  * a tier.
  *
  * A device that reports a plain tier is still read (some models may); anything else — an unknown shape,
- * a mode with no entry, a tier not in {@link RECORDING_QUALITY_TIERS} — is `undefined` rather than a guess.
+ * a mode with no entry, a tier outside the supplied domain — is `undefined` rather than a guess.
  */
-function decodeRecordingQualityTier(raw: unknown): number | undefined {
-  if (typeof raw === "number" || typeof raw === "string") return resolveRecordingQualityTier(raw);
+function decodeRecordingQualityTier(
+  raw: unknown,
+  tiers: Readonly<Record<number, string>> = RECORDING_QUALITY_TIERS,
+): number | undefined {
+  if (typeof raw === "number" || typeof raw === "string") return resolveRecordingQualityTier(raw, tiers);
   if (typeof raw !== "object" || raw === null) return undefined;
   const cfg = raw as Record<string, unknown>;
   const mode = cfg[`mode_${Number(cfg.cur_mode) || 0}`];
   const quality = typeof mode === "object" && mode !== null ? (mode as Record<string, unknown>).quality : undefined;
-  return typeof quality === "number" ? resolveRecordingQualityTier(quality) : undefined;
+  return typeof quality === "number" ? resolveRecordingQualityTier(quality, tiers) : undefined;
 }
 
 /**
@@ -780,6 +795,9 @@ export const CAMERA_MEMBERS = {
         typeof raw === "string" && isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel })
           ? (configObject(raw) ?? raw)
           : raw,
+        isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel })
+          ? t9000RecordingQualityTiers(ctx.model)
+          : RECORDING_QUALITY_TIERS,
       ),
     decodedKind: "enum",
     decodedValues: Object.keys(RECORDING_QUALITY_TIERS).map(Number),
@@ -794,17 +812,14 @@ export const CAMERA_MEMBERS = {
     description:
       "Recording quality tier (2731). T9000 uses exact base64 text of the reported capture config, " +
       "changing only mode_0.quality and preserving cur_mode, mode_1 and all other fields. " +
-      "T9000 labels are 1 = 720P (not live-tested), 2 = 1080P, 3 = 2K on T8416 or 3K otherwise. " +
+      "T9000 labels are 1 = 720P (not live-tested), 2 = 1080P, 3 = 2K on T8416 or 3K otherwise; " +
+      "T8416 additionally supports 4 = 4K, and T8170 supports 0 = Auto. " +
       "Other stations retain the 1350 SET_PAYLOAD quality write and active-mode read.",
     args: [{ name: "quality", kind: "enum", description: "A tier; the resolution name it maps to is accepted too." }],
-    ...accepts<RecordingQualityName | "720P" | "1080P" | "2K" | "3K">(),
+    ...accepts<RecordingQualityName | "720P" | "1080P" | "2K" | "3K" | "4K" | "Auto">(),
     write: (v, ctx) => {
       const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
-      const q =
-        t9000 && typeof v === "string"
-          ? Number(Object.entries(t9000RecordingQualityTiers(ctx.model)).find(([, label]) => label === v)?.[0]) ||
-            resolveRecordingQualityTier(v)
-          : resolveRecordingQualityTier(v);
+      const q = resolveRecordingQualityTier(v, t9000 ? t9000RecordingQualityTiers(ctx.model) : RECORDING_QUALITY_TIERS);
       if (q != null && t9000) {
         return parameterCommand(
           CAMERA_CMD.RECORDING_QUALITY_SET,

@@ -701,6 +701,8 @@ export function memberWrite(
   value: boolean | number | string,
   ctx: CommandContext,
 ): Command {
+  const { values, dynamic } = resolvedEnum(m, ctx);
+  if (dynamic) m = { ...m, enumValues: values, decodedValues: Object.keys(values!).map(Number) };
   m = { ...m, ...numericRange(m, ctx) };
   if (!inDomain(m, value)) throw new Error(rejection(name, m, value));
   const cmd = m.write?.(value, ctx);
@@ -818,11 +820,12 @@ function rejection(name: string, m: ValueMember, value: unknown): string {
  */
 function describeWrite(name: string, m: ValueMember, reported: boolean, ctx: AvailabilityContext): ActionSpec {
   const stateful = !m.writeOnly && reported;
+  const { values, dynamic } = resolvedEnum(m, ctx);
   const derived: ActionArgSpec = {
     name,
     kind: m.decodedKind ?? m.kind ?? "text",
     ...numericRange(m, ctx),
-    ...(m.decodedValues ? { values: m.decodedValues } : {}),
+    ...(dynamic ? { values: Object.keys(values!).map(Number) } : m.decodedValues ? { values: m.decodedValues } : {}),
   };
   return {
     form: stateful ? "stateful" : "momentary",
