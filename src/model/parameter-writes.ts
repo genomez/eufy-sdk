@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Command, CommandSink } from "../core/contracts.js";
+import { CompositeWriteSupersededError } from "../core/contracts.js";
 import { configObject } from "./capabilities/config-value.js";
 
 /** Deferred composite builders retain their parameter owner without adding wire fields. */
@@ -14,8 +15,17 @@ export function dispatchParameterCommand(
   return prepared.get(command)?.(sink, acknowledged) ?? sink.dispatch(command);
 }
 
-/** An acknowledged field retains its pre-write report until confirmation, replacement, or expiry. */
-type Patch = { baseline: unknown; value: unknown; acknowledgedAt: number };
+/** A field retains its original baseline and ordered acknowledgements until external replacement or expiry. */
+type Patch = { baseline: unknown; values: { value: unknown; acknowledgedAt: number }[] };
+
+/** Prune expired acknowledgements and recognize baseline or retained values as lagging reports. */
+function lagging(patch: Patch, value: unknown): boolean {
+  patch.values = patch.values.filter((entry) => Date.now() - entry.acknowledgedAt < 120_000);
+  return (
+    patch.values.length > 0 &&
+    (isDeepStrictEqual(value, patch.baseline) || patch.values.some((entry) => isDeepStrictEqual(value, entry.value)))
+  );
+}
 /** A queued intent contains only explicitly requested fields; superseded fields are removed before send. */
 type Pending = {
   param: number;
@@ -44,7 +54,7 @@ function put(config: Record<string, unknown>, path: string, value: unknown): voi
   owner[keys.at(-1)!] = structuredClone(value);
 }
 
-/** Per-device field overlays expire after 120 seconds; at most 32 intents wait up to 60 seconds. */
+/** Per-device field overlays expire after 120 seconds; at most 32 intents per parameter wait up to 60 seconds. */
 export class ParameterWrites {
   private readonly tracked = new Set<number>();
   private readonly observed = new Map<number, unknown>();
@@ -54,7 +64,7 @@ export class ParameterWrites {
   private readonly queue: Pending[] = [];
   private generation = 0;
 
-  /** Identical stale reports preserve patches; any changed baseline field retires its own patch. */
+  /** Baselines and retained acknowledgements preserve patches; third values retire only their own field. */
   observe(param: number, value: unknown): void {
     if (!this.tracked.has(param)) return;
     this.observed.set(param, structuredClone(value));
@@ -62,8 +72,7 @@ export class ParameterWrites {
     for (const patches of [this.patches.get(param), this.flights.get(param)]) {
       if (!patches) continue;
       for (const [path, patch] of patches) {
-        if (Date.now() - patch.acknowledgedAt >= 120_000 || !isDeepStrictEqual(field(config, path), patch.baseline))
-          patches.delete(path);
+        if (!lagging(patch, field(config, path))) patches.delete(path);
       }
     }
   }
@@ -75,16 +84,17 @@ export class ParameterWrites {
     this.observed.clear();
     this.patches.clear();
     this.flights.clear();
+    this.active.clear();
     for (const pending of [...this.queue]) this.remove(pending, new Error("Composite write owner changed"));
   }
 
-  /** Apply only unexpired patches whose individual reported baselines have not changed. */
+  /** Compose the latest acknowledgement over lagging reports; expired or externally edited fields retire. */
   private current(param: number, raw = this.observed.get(param)): unknown {
     const config = configObject(raw);
     if (!config) return raw;
     for (const [path, patch] of this.patches.get(param) ?? []) {
-      if (Date.now() - patch.acknowledgedAt < 120_000 && isDeepStrictEqual(field(config, path), patch.baseline))
-        put(config, path, patch.value);
+      if (lagging(patch, field(config, path))) put(config, path, patch.values.at(-1)!.value);
+      else this.patches.get(param)!.delete(path);
     }
     return config;
   }
@@ -98,7 +108,7 @@ export class ParameterWrites {
     pending.reject(error);
   }
 
-  /** Drain each parameter independently while preserving device-wide admission bounds. */
+  /** Drain each parameter independently; completions from older owners cannot release a new owner's slot. */
   private drain(param: number): void {
     if (this.active.has(param)) return;
     const index = this.queue.findIndex((pending) => pending.param === param);
@@ -106,10 +116,12 @@ export class ParameterWrites {
     const pending = this.queue.splice(index, 1)[0]!;
     clearTimeout(pending.timer);
     this.active.add(param);
+    const generation = this.generation;
     void pending
       .run()
       .then(pending.resolve, pending.reject)
       .finally(() => {
+        if (generation !== this.generation) return;
         this.active.delete(param);
         this.drain(param);
       });
@@ -129,13 +141,13 @@ export class ParameterWrites {
         new Promise<void>((resolve, reject) => {
           if (paths.length === 0 || paths.length > 32) return reject(new Error("Invalid composite write fields"));
           const remaining = this.queue.filter(
-            (pending) => pending.param !== param || [...pending.fields.keys()].some((path) => !requested.has(path)),
+            (pending) => pending.param === param && [...pending.fields.keys()].some((path) => !requested.has(path)),
           );
           if (remaining.length >= 32) return reject(new Error("Composite write queue is full"));
           for (const pending of [...this.queue]) {
             if (pending.param !== param) continue;
             for (const path of requested.keys()) pending.fields.delete(path);
-            if (pending.fields.size === 0) this.remove(pending, new Error("Composite write superseded before send"));
+            if (pending.fields.size === 0) this.remove(pending, new CompositeWriteSupersededError());
           }
           this.tracked.add(param);
           this.observe(param, initial);
@@ -156,7 +168,11 @@ export class ParameterWrites {
               const flight = new Map<string, Patch>();
               for (const [path, value] of pending.fields) {
                 put(base, path, value);
-                flight.set(path, { baseline: structuredClone(field(report, path)), value, acknowledgedAt: Infinity });
+                const previous = this.patches.get(param)?.get(path);
+                flight.set(path, {
+                  baseline: structuredClone(previous ? previous.baseline : field(report, path)),
+                  values: [...structuredClone(previous?.values ?? []), { value, acknowledgedAt: Infinity }],
+                });
               }
               const next =
                 template.kind === "set-payload"
@@ -171,15 +187,16 @@ export class ParameterWrites {
                 let patches = this.patches.get(param);
                 if (!patches) this.patches.set(param, (patches = new Map()));
                 for (const [path, patch] of flight) {
-                  if (!isDeepStrictEqual(patch.value, patch.baseline))
-                    patches.set(path, { ...patch, acknowledgedAt: Date.now() });
-                  else patches.delete(path);
+                  for (const entry of patch.values)
+                    if (entry.acknowledgedAt === Infinity) entry.acknowledgedAt = Date.now();
+                  patches.set(path, patch);
                 }
               } finally {
                 if (this.flights.get(param) === flight) this.flights.delete(param);
               }
             },
           };
+          pending.timer.unref?.();
           this.queue.push(pending);
           this.drain(param);
         }),

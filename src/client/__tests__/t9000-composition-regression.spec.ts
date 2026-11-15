@@ -79,6 +79,40 @@ async function ready() {
   for (let i = 0; i < 100; i++) await Promise.resolve();
 }
 
+it.each(["generic", "generic-held", "fluent-refresh", "fresh-handle", "getter-refresh"])(
+  "preserves realtime-confirmed brightness across stale cloud reads via %s",
+  async (route) => {
+    const f = fixture({ autoRealtime: route === "getter-refresh" });
+    (f.app as unknown as { awaitFirstRealtimeState: () => Promise<void> }).awaitFirstRealtimeState = async () => {};
+    const d = route === "generic" ? undefined : await f.app.getDevice("fx-cam-a");
+    await f.app.setProperty("fx-cam-a", "motionLightBrightness", 70);
+    f.internal.applyRealtimeState("fx-cam-a", { 1422: JSON.stringify({ ...motion, brightness: 70 }) });
+    if (route === "fluent-refresh") f.internal.applyAndAnnounce(d!, { ...f.records["fx-cam-a"]!.params });
+    if (route === "getter-refresh") {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+      d!.getProperties();
+      await ready();
+      clock.mockRestore();
+    }
+    if (route === "fresh-handle") await (await f.app.getDevice("fx-cam-a")).light!()!.setMotionLightDuration!(45);
+    else if (route === "fluent-refresh" || route === "getter-refresh") await d!.light!()!.setMotionLightDuration!(45);
+    else await f.app.setProperty("fx-cam-a", "motionLightDuration", 45);
+    expect(payload(f)).toMatchObject({ brightness: 70, time: 45 });
+  },
+);
+
+it.each([80, 50])("preserves repeated same-field ACK %s after a poll of the first value", async (brightness) => {
+  const f = fixture();
+  const d = await f.app.getDevice("fx-cam-a");
+  await d.light!()!.setMotionLightBrightness!(70);
+  await d.light!()!.setMotionLightBrightness!(brightness);
+  f.internal.applyPolledParams([
+    { deviceSn: "fx-cam-a", paramType: 1422, from: params[1422], to: JSON.stringify({ ...motion, brightness: 70 }) },
+  ]);
+  await d.light!()!.setMotionLightDuration!(45);
+  expect(payload(f)).toMatchObject({ brightness, time: 45 });
+});
+
 it.each([false, true])("preserves an ACK across the first fresh getDevice, fluent=%s", async (fluent) => {
   const f = fixture();
   await f.app.setProperty("fx-cam-a", "motionLightBrightness", 70);

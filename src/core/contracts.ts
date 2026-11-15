@@ -14,6 +14,18 @@
 /** Why {@link MediaProvider.snapshotStored} has no retained push thumbnail to return. */
 export type StoredSnapshotUnavailableReason = "not-observed" | "pending" | "download-failed" | "invalid-image";
 
+/** An unsent composite intent was replaced by a newer intent for the same fields. */
+export class CompositeWriteSupersededError extends Error {
+  readonly code = "command_superseded_before_send";
+  readonly status = "superseded_before_send";
+  readonly sendAttempted = false;
+
+  constructor() {
+    super("Composite write superseded before send");
+    this.name = "CompositeWriteSupersededError";
+  }
+}
+
 /**
  * Thrown by {@link MediaProvider.snapshotStored} when no validated push thumbnail is retained. The
  * reason distinguishes absence, acquisition still in progress, and the latest terminal failure; the
