@@ -3558,8 +3558,14 @@ export class EufyMega extends EventEmitter {
       const present = new Set(Object.keys(rec.params).map(Number));
       const ids = new Set([...(switched ? [] : (this.boundParamIds.get(cached.sn) ?? [])), ...present]);
       if (oldContext) {
-        const ctx = this.contextForRecord(cached.sn, rec, rec.model ? this.dpCatalogCache.get(rec.model) : undefined);
-        if (typeof raw.device_channel !== "number") ctx.channel = oldContext.channel;
+        const ctx = this.contextForRecord(
+          cached.sn,
+          rec,
+          rec.model ? this.dpCatalogCache.get(rec.model) : undefined,
+          true,
+        );
+        if (typeof raw.device_channel !== "number" && station !== cached.sn) ctx.channel = oldContext.channel;
+        if (!switched) ctx.readParameter = oldContext.readParameter;
         ctx.paramIds = ids;
         ctx.capabilities = new Set(dev.capabilities);
         const comparable = (value: CommandContext) => ({
@@ -4614,7 +4620,8 @@ export class EufyMega extends EventEmitter {
           ...previous,
           stationSerial: station === cached.sn ? undefined : station,
           homeBaseAttached: station !== cached.sn,
-          channel: typeof raw.device_channel === "number" ? raw.device_channel : previous.channel,
+          channel:
+            typeof raw.device_channel === "number" ? raw.device_channel : station === cached.sn ? 0 : previous.channel,
           ...stationContext,
         };
         if (!structuralEqual(previous, ctx)) {
@@ -4651,8 +4658,16 @@ export class EufyMega extends EventEmitter {
     }
   }
 
-  /** The same context derivation for fetched records and cached polls; this half performs no I/O. */
-  private contextForRecord(sn: string, rec: DeviceRecord, dpCatalog?: DpCatalog): ReadContext {
+  /**
+   * Derive a context without I/O. Poll records seed missing snapshot entries only; accepted poll
+   * changes update existing entries through {@link applyPolledParams}, preserving realtime revisions.
+   */
+  private contextForRecord(
+    sn: string,
+    rec: DeviceRecord,
+    dpCatalog?: DpCatalog,
+    preserveSnapshot = false,
+  ): ReadContext {
     // Resolve the record synchronously from the registry (already loaded by `record()`) — the same
     // single lookup the command sink uses, and it never opens a transport just to read a record.
     const dev = this.registry.require(sn);
@@ -4662,9 +4677,14 @@ export class EufyMega extends EventEmitter {
     const member = (raw.member ?? {}) as Record<string, any>;
     const resolved = resolveDevice(rec);
     const revisions = new Map(this.deviceRevisions(sn));
+    const previous = this.parameterReadSnapshots.get(sn);
+    const retained =
+      preserveSnapshot && previous?.namespace === namespaceForCodec(resolved.codec) ? previous : undefined;
+    if (retained)
+      for (const id of Object.keys(retained.params).map(Number)) revisions.set(id, retained.revisions.get(id) ?? 0);
     this.parameterReadSnapshots.set(sn, {
       namespace: namespaceForCodec(resolved.codec),
-      params: { ...rec.params, ...rec.dpParams },
+      params: { ...rec.params, ...rec.dpParams, ...retained?.params },
       revisions,
     });
     return {
@@ -4674,7 +4694,7 @@ export class EufyMega extends EventEmitter {
       model: rec.model,
       category: rec.category,
       serial: sn,
-      stationSerial: rec.parentSn,
+      stationSerial: rec.parentSn || undefined,
       // Identity metadata for `info`, for a host's device-registry surface. `name` = the app-shown
       // device_name (registry's `name`), not the resolved codec/inferred name. firmware/hardware come
       // straight off the device record: `main_sw_version` / `main_hw_version` — the same fields the v6
@@ -4698,15 +4718,13 @@ export class EufyMega extends EventEmitter {
       homeBaseAttached: !!rec.parentSn && rec.parentSn !== sn,
       ...this.parentStationContext(dev),
       readParameter: (param) => {
-        const device = this.liveDevices.get(sn)?.deref();
-        if (device && namespaceForCodec(device.codec) !== namespaceForCodec(resolved.codec))
-          throw new Error("Composite write parameter namespace changed; refresh the device handle");
-        const live = device?.readRawParameter(param);
-        if (live !== undefined) return live;
         const latestRevisions = this.deviceRevisions(sn);
         const snapshot = this.parameterReadSnapshots.get(sn);
-        if (!snapshot || snapshot.namespace !== namespaceForCodec(resolved.codec))
-          throw new Error("Composite write requires current raw parameter state; refresh the device handle");
+        if (!snapshot || snapshot.namespace !== namespaceForCodec(resolved.codec)) return undefined;
+        const device = this.liveDevices.get(sn)?.deref();
+        if (device && namespaceForCodec(device.codec) !== namespaceForCodec(resolved.codec)) return undefined;
+        const live = device?.readRawParameter(param);
+        if (live !== undefined) return live;
         if ((latestRevisions.get(param) ?? 0) !== (snapshot.revisions.get(param) ?? 0))
           return this.registry.knownParam(sn, param);
         return snapshot.params[param];

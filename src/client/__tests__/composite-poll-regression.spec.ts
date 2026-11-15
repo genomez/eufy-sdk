@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { Command } from "../../core/contracts.js";
 import type { DeviceRegistry } from "../device-registry.js";
 import type { Device } from "../../model/device.js";
+import type { CommandContext } from "../../model/capabilities/types.js";
 import { EufyMega } from "../eufy-mega.js";
 
 const sn = "synthetic-floodlight";
@@ -123,6 +124,55 @@ function privateLogs(f: Awaited<ReturnType<typeof fixture>>): void {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each(cases.flatMap((c) => [false, true].map((duringPoll) => ({ ...c, duringPoll }))))(
+  "preserves newer $param after a lagging poll and collection, duringPoll=$duringPoll",
+  async (c) => {
+    const f = await fixture({ [c.param]: encode(c.cloud) });
+    const older = await f.app.getDevice(sn);
+    const fresh = await f.app.getDevice(sn);
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => (release = resolve));
+    const getDevices = f.internal.registry.getDevices.bind(f.internal.registry);
+    vi.spyOn(f.internal.registry, "getDevices").mockImplementationOnce(async () => {
+      await waiting;
+      return getDevices();
+    });
+    if (c.duringPoll) f.cloud[c.param] = encode({ ...c.cloud, stale: true });
+    else f.internal.applyRealtimeState(sn, { [c.param]: encode(c.report) });
+    const poll = f.internal.pollOnce();
+    if (c.duringPoll) f.internal.applyRealtimeState(sn, { [c.param]: encode(c.report) });
+    release();
+    await poll;
+    expect(fresh.readRawParameter(c.param)).toBe(encode(c.report));
+    const internal = f.app as unknown as {
+      liveDevices: Map<string, WeakRef<Device>>;
+      readContexts: WeakMap<Device, CommandContext>;
+    };
+    internal.liveDevices.set(sn, { deref: () => undefined } as WeakRef<Device>);
+    expect(internal.readContexts.get(older)!.readParameter!(c.param)).toBe(encode(c.report));
+    if (c.param === 1421) await older.light!()!.setLightSchedule!("[]");
+    else if (c.param === 1422) await older.light!()!.setMotionLightBrightness!(80);
+    else await older.camera!()!.setRecordingQuality!("720P");
+    expect(config(f.sent.at(-1)!)).toEqual({ ...c.report, ...c.patch });
+    privateLogs(f);
+  },
+);
+
+it.each(cases)("retains snapshot-only $param config across a poll and collection", async (c) => {
+  const f = await fixture();
+  f.overlay[c.param] = encode(c.report);
+  const older = await f.app.getDevice(sn);
+  await f.app.getDevice(sn);
+  await f.internal.pollOnce();
+  const internal = f.app as unknown as { liveDevices: Map<string, WeakRef<Device>> };
+  internal.liveDevices.set(sn, { deref: () => undefined } as WeakRef<Device>);
+  if (c.param === 1421) await older.light!()!.setLightSchedule!("[]");
+  else if (c.param === 1422) await older.light!()!.setMotionLightBrightness!(80);
+  else await older.camera!()!.setRecordingQuality!("720P");
+  expect(config(f.sent.at(-1)!)).toEqual({ ...c.report, ...c.patch });
+  privateLogs(f);
+});
 
 it.each(cases)(
   "retains the joined $param config over invalid cloud values after the newest handle is collected",

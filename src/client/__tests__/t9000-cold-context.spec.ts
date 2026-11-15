@@ -51,6 +51,7 @@ function fixture(stationModel = "T9000", model = "T8425", reported: Record<numbe
   const internal = app as unknown as {
     registry: DeviceRegistry;
     reconcileStationContexts(): void;
+    reconcilePolledReads(changes: []): Set<string>;
     applyRealtimeState(sn: string, params: Record<number, string>): void;
     commandSinkFor(
       sn: string,
@@ -87,6 +88,72 @@ async function expectColdSettings(device: Device, sent: Command[]) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe("held context lifecycle regressions", () => {
+  it.each(["report", "roster"])("accepts %s updates after disconnect without a composite snapshot", async (path) => {
+    const f = fixture("T9000", "T8425", { 1045: "1" });
+    const device = await f.app.getDevice(f.camera.sn);
+    await f.app.disconnect();
+    if (path === "report") {
+      expect(() => f.internal.applyRealtimeState(f.camera.sn, { 1045: "0" })).not.toThrow();
+      expect(device.readRawParameter(1045)).toBe("0");
+    } else {
+      f.camera.raw = { device_type: 47, device_channel: 3 };
+      expect(() => f.internal.reconcileStationContexts()).not.toThrow();
+    }
+    expect(device.camera!()!.setRecordingQuality).toBeUndefined();
+    expect(f.sent).toEqual([]);
+  });
+
+  it("returns undefined to old readers after the current device changes namespace", async () => {
+    const f = fixture();
+    const older = await f.app.getDevice(f.camera.sn);
+    const internal = f.app as unknown as { readContexts: WeakMap<Device, CommandContext> };
+    const ctx = internal.readContexts.get(older)!;
+    f.record.model = "T2080";
+    f.record.deviceType = undefined;
+    f.record.category = "clean";
+    f.record.params = {};
+    await f.app.getDevice(f.camera.sn);
+    expect(() => ctx.readParameter!(2731)).not.toThrow();
+    expect(ctx.readParameter!(2731)).toBeUndefined();
+    await expect(older.camera!()!.setRecordingQuality!(1)).rejects.toThrow();
+    expect(f.sent).toEqual([]);
+  });
+
+  it("does not rebind standalone contexts on the second poll and roster cycle", async () => {
+    const f = fixture();
+    f.camera.stationSn = f.camera.sn;
+    f.camera.raw = { device_type: 47, device_channel: 2, station_sn: "" };
+    f.record.parentSn = "";
+    const device = await f.app.getDevice(f.camera.sn);
+    const bind = vi.spyOn(device, "bindActions");
+    f.internal.reconcileStationContexts();
+    f.internal.reconcilePolledReads([]);
+    bind.mockClear();
+    f.internal.reconcileStationContexts();
+    f.internal.reconcilePolledReads([]);
+    expect(bind).not.toHaveBeenCalled();
+  });
+
+  it("uses the fresh standalone channel after an attached device loses its parent", async () => {
+    const f = fixture();
+    const held = await f.app.getDevice(f.camera.sn);
+    f.camera.stationSn = f.camera.sn;
+    f.camera.raw = { device_type: 47, station_sn: "" };
+    f.record.parentSn = "";
+    f.internal.reconcileStationContexts();
+    const fresh = await f.app.getDevice(f.camera.sn);
+    await held.camera!()!.setStatusLed!(true);
+    await fresh.camera!()!.setStatusLed!(true);
+    expect(f.sent).toEqual([expect.objectContaining({ channel: 0 }), expect.objectContaining({ channel: 0 })]);
+    vi.mocked(f.internal.commandSinkFor).mockRestore();
+    f.camera.stationSn = "fixture-station";
+    f.internal.reconcileStationContexts();
+    await expect(held.camera!()!.setStatusLed!(true)).rejects.toThrow();
+    expect(f.sent).toHaveLength(2);
+  });
+});
 
 describe("station context on the first retained report", () => {
   it.each(["late-station", "changed-parent"])("refreshes all held contexts after %s", async (change) => {
