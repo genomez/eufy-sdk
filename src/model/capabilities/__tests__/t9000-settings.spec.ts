@@ -139,6 +139,38 @@ describe("T9000 capture settings", () => {
       expect(() => memberWrite("workingMode", BATTERY_MEMBERS.workingMode, 3, { ...ctx, model })).not.toThrow();
     }
   });
+  it("publishes and writes the T8416 night-vision modes seen in the app", () => {
+    const context = { ...ctx, model: "T8416", channelIsUnambiguous: true, paramIds: new Set([...ctx.paramIds!, 1277]) };
+    const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: 3 }) });
+    const read = describeCapabilities({ camera: acts }, context)[0]!.reads.find((r) => r.accessor === "nightVision")!;
+    expect(read.labels).toEqual({ 0: "Off", 1: "Infrared", 3: "Infrared On" });
+    expect(read.values).toEqual([0, 1, 3]);
+    for (const mode of [0, 1, 3, "3"]) {
+      expect(buildCommand("nightVision", mode, context)).toEqual(
+        buildCommand("nightVision", Number(mode), { ...context, model: "T8416P00" }),
+      );
+      expect(buildCommand("nightVision", mode, context)).toBeDefined();
+    }
+    expect(() => buildCommand("nightVision", 2, context)).toThrow(/valid value/);
+  });
+  it.each([
+    ["T8425", "T9000"],
+    ["T8416", "T8030"],
+  ])("keeps the base night-vision modes on %s with %s", (model, stationModel) => {
+    const context = {
+      ...ctx,
+      model,
+      stationModel,
+      channelIsUnambiguous: true,
+      paramIds: new Set([...ctx.paramIds!, 1277]),
+    };
+    const { acts } = bind<CameraActions>("camera", context, { read: () => ({ value: 1 }) });
+    expect(
+      describeCapabilities({ camera: acts }, context)[0]!.reads.find((r) => r.accessor === "nightVision")?.labels,
+    ).toEqual({ 0: "Off", 1: "Infrared", 2: "Full Color" });
+    expect(buildCommand("nightVision", 2, context)).toBeDefined();
+    expect(() => buildCommand("nightVision", 3, context)).toThrow(/valid value/);
+  });
   it.each(["T8425", "T8426", "T8171", "T8134", "T9999"])("does not extend the recording domain on %s", (model) => {
     const context = { ...ctx, model, readParameter: () => config };
     for (const tier of [0, 4]) {

@@ -408,6 +408,8 @@ function snoozePayload(seconds: number): Record<string, unknown> {
  * device has not reported one, or reports a shape without a numeric `snooze_time`.
  */
 function decodeSnoozeSeconds(raw: ParamValue | undefined): number | undefined {
+  // Every T9000-attached camera reports an empty string while no snooze is active (read live, 15 Nov 2026).
+  if (raw === "") return 0;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
   const seconds = (raw as Record<string, unknown>).snooze_time;
   return typeof seconds === "number" && Number.isFinite(seconds) ? seconds : undefined;

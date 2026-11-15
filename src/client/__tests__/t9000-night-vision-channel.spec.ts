@@ -67,9 +67,12 @@ describe("T9000 night vision target channel", () => {
       for (const channel of [0, 1, 3, 9]) {
         const { app, target, rtc, p2p, device } = fixture(model, channel);
         expect((device.camera!() as CameraActions).setNightVision).toBeTypeOf("function");
-        for (const mode of [0, 1, 2]) await app.setProperty(target.sn, "nightVision", mode);
+        // A T8416 has no spotlight mode; its third mode is 3 ("Infrared On").
+        const modes = model === "T8416" ? [0, 1, 3] : [0, 1, 2];
+        for (const mode of modes) await app.setProperty(target.sn, "nightVision", mode);
         expect(rtc).toHaveBeenCalledTimes(3);
-        for (const [mode, args] of rtc.mock.calls.entries()) {
+        for (const [index, args] of rtc.mock.calls.entries()) {
+          const mode = modes[index];
           const [, command] = args as unknown as [string, Command];
           expect(command).toEqual({
             kind: "set-payload",

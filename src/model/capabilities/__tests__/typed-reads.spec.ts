@@ -130,6 +130,10 @@ describe("typed capability reads", () => {
 
     const seconds: number | undefined = dev.motion?.()?.snoozeTime;
     expect(seconds).toBe(3600);
+
+    const idle = Device.fromRecord("SN_IDLE", { ...rec, params: { [snooze]: "" } });
+    bind(idle, [snooze]);
+    expect(idle.motion?.()?.snoozeTime).toBe(0);
   });
 
   /**

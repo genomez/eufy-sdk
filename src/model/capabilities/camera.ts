@@ -206,6 +206,17 @@ export const NightVision = {
 /** A night-vision mode — the value side of {@link NightVision}. */
 export type NightVisionValue = (typeof NightVision)[keyof typeof NightVision];
 
+/** T8416 modes on a T9000, read live from the app: it has no spotlight mode, and 3 is "Infrared On". */
+const T9000_T8416_NIGHT_VISION: Readonly<Record<number, string>> = { 0: "Off", 1: "Infrared", 3: "Infrared On" };
+
+/** The per-device night-vision set, where the model's app modes differ from {@link NightVision}. */
+function nightVisionDomain(ctx: AvailabilityContext): Readonly<Record<number, string>> | undefined {
+  return isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) &&
+    ctx.model?.trim().toUpperCase().startsWith("T8416")
+    ? T9000_T8416_NIGHT_VISION
+    : undefined;
+}
+
 /**
  * Video record-quality names. The stored value is a quality TIER; the two lower tiers are the same
  * resolution on every camera confirmed so far, and the top tier is whatever the camera's sensor gives —
@@ -730,13 +741,22 @@ export const CAMERA_MEMBERS = {
     type: "enum",
     kind: "enum",
     enumValues: { 0: "Off", 1: "Infrared", 2: "Full Color" },
+    enumValuesFor: nightVisionDomain,
+    deviceEnumWrites: true,
     provenance: "verified",
     description:
       "Night-vision mode (NIGHT_VISION_TYPE 1277): 0 = off, 1 = infrared (B&W), 2 = full colour. " +
       "✅ wire verified live (T8425 ch3): 1350 SET_PAYLOAD, {channel:N, night_sion:mode}. T9000 uses channel N in the header; other stations use zero. " +
-      "Enum labels are best-guess. Some models omit full colour.",
+      "A T8416 on a T9000 has 0 = Off, 1 = Infrared, 3 = Infrared On and no full colour (read live from the app). " +
+      "Other enum labels are best-guess. Some models omit full colour.",
     write: (v, ctx) => {
-      const nv = coerceEnumValue(NightVision, v);
+      const domain = nightVisionDomain(ctx);
+      const n = Number(v);
+      const nv = domain
+        ? Number.isInteger(n) && Object.hasOwn(domain, n)
+          ? n
+          : undefined
+        : coerceEnumValue(NightVision, v);
       const channel = ctx.channel;
       const t9000 = isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel });
       if (!Number.isInteger(channel) || channel < 0 || channel >= 255)

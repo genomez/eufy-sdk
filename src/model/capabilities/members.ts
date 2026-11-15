@@ -59,6 +59,8 @@ export interface ValueMember {
    * static `enumValues` (or none) in place.
    */
   enumValuesFor?: (ctx: AvailabilityContext) => Record<number, string> | undefined;
+  /** Writes accept only the per-device `enumValuesFor` set, which is the device's whole write domain. */
+  deviceEnumWrites?: true;
   provenance?: PropertySpec["provenance"];
   invert?: boolean;
   description: string;
@@ -704,6 +706,7 @@ export function memberWrite(
   const { values, dynamic } = resolvedEnum(m, ctx);
   // Only members that publish decodedValues narrow writes to their per-device set; others keep their checks.
   if (dynamic && m.decodedValues) m = { ...m, enumValues: values, decodedValues: Object.keys(values!).map(Number) };
+  else if (dynamic && m.deviceEnumWrites) m = { ...m, enumValues: values };
   m = { ...m, ...numericRange(m, ctx) };
   if (!inDomain(m, value)) throw new Error(rejection(name, m, value));
   const cmd = m.write?.(value, ctx);
