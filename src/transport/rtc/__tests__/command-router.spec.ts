@@ -7,7 +7,6 @@ import { RtcCommandRouter, type RtcCommandRouterDeps } from "../command-router.j
 import type { RtcSession, RtcSessionOptions } from "../session.js";
 import { buildPortalHeader, parsePortalHeader, PORTAL_HEADER_LENGTH, PortalLinkType } from "../portal-packet.js";
 import { PORTAL_CMD_SET_PAYLOAD, PORTAL_STATION_CHANNEL } from "../commands.js";
-import { buildIntStringCommandPayload, buildStringCommandPayload } from "../../p2p/codec.js";
 
 /** A stand-in for RtcSession: comes up on connect(), answers every send with a 1350 ACK unless told not to. */
 class FakeSession extends EventEmitter {

@@ -2124,8 +2124,8 @@
       "sha256": "cfc44d5c87ea52e4307849a2b99750a353ae7b629dedb2af8018c84da5876d50"
     },
     "src/transport/rtc/__tests__/command-router.spec.ts": {
-      "bytes": 56892,
-      "sha256": "6e1bbe40129113897d949d5a68ef94b63fef49c89c724172d3c0453d74a6b07e"
+      "bytes": 56798,
+      "sha256": "c4ed8c83aea8911b9a01eeda6633230dd9e432685166dec443196ea6ccda7904"
     },
     "src/transport/rtc/__tests__/command-transport-evidence.spec.ts": {
       "bytes": 17481,
