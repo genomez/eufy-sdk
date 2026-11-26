@@ -224,7 +224,7 @@ export interface RtcCommandRouterDeps {
    * surfaces as this router's own error rather than the caller's timeout.
    */
   connectTimeoutMs?: number;
-  /** Remote SDP offer deadline after grant. Default 3000 ms; 0 disables. */
+  /** Remote SDP offer deadline after grant. Defaults to 0 ms (disabled). */
   offerWaitMs?: number;
   /** Maximum call retries during session setup (the session default is preserved when omitted). */
   maxCallRetries?: number;

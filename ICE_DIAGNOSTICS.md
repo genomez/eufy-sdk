@@ -42,8 +42,9 @@ are included here.
   commands and legacy callers retain the same owner. The failed transport is disposed without
   aborting that queue. The relay failure or router reset closes it normally. New commands join the
   same relay session, with cancellation, supersession and original command budgets still enforced.
-- A grant arms a separate SDP offer deadline for current and candidate sessions. Set
-  `rtc.offerWaitMs` to adjust the default 3000 ms or to `0` to disable it. An offer already received,
+- The separate SDP offer deadline defaults to off (`rtc.offerWaitMs: 0`). Set
+  `rtc.offerWaitMs` to a positive number of milliseconds to arm it after a grant for current and
+  candidate sessions. An offer already received,
   or one received before the timer fires, satisfies the deadline even if peer setup is still pending.
   Expiry uses the regular hangup and close path, records `offer_timeout` in connection and renewal
   failure evidence, and lets the existing retry policy decide when to open a fresh session.

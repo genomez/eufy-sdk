@@ -27,9 +27,9 @@ export const BATTERY_PARAM = {
   BATTERY_TEMP: 1138,
   /** Battery health 0-100 (app `APP_CMD_DEV_BATTERY_HEALTHY_V2`). */
   BATTERY_HEALTH: 1198,
-  /** T9000 battery health percent: live cloud read, owner-app matched 2026-11-17. */
+  /** T9000 battery health percent: live cloud read, matched the Eufy app. */
   STATION_BATTERY_HEALTH: 1314,
-  /** T9000 estimated battery life seconds: live cloud read, owner-app matched 2026-11-17. */
+  /** T9000 estimated battery life seconds: live cloud read, matched the Eufy app. */
   STATION_BATTERY_LIFE_ESTIMATE: 1313,
   /** Charging-in-progress flag (app `APP_CMD_SET_POWER_CHARGE`). */
   POWER_CHARGE: 1293,
@@ -486,7 +486,7 @@ export const BATTERY_MEMBERS = cellGated({
    * provenance: the id is read out of the disassembled app rather than from a captured change.
    * T8214 has no app health reading; T8217 inherits the same app family. Their 1198 placeholders
    * are excluded by model, without discarding a reported zero on other models.
-   * T9000-family stations use 1314: live cloud read, owner-app matched 2026-11-17.
+   * T9000-family stations use 1314: live cloud read, matched the Eufy app.
    */
   health: {
     param: BATTERY_PARAM.BATTERY_HEALTH,
@@ -507,9 +507,9 @@ export const BATTERY_MEMBERS = cellGated({
     },
     description:
       "Battery health 0-100 on all models (1198 APP_CMD_DEV_BATTERY_HEALTHY_V2; T9000 uses 1314, " +
-      "live cloud read, owner-app matched 2026-11-17).",
+      "live cloud read, matched the Eufy app).",
   },
-  /** T9000 remaining runtime in seconds: live cloud read, owner-app matched 2026-11-17. */
+  /** T9000 remaining runtime in seconds: live cloud read, matched the Eufy app. */
   lifeEstimate: {
     param: BATTERY_PARAM.STATION_BATTERY_LIFE_ESTIMATE,
     property: "batteryLifeEstimate",
@@ -525,7 +525,7 @@ export const BATTERY_MEMBERS = cellGated({
       const value = Number(raw);
       return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
     },
-    description: "Estimated battery life in seconds (1313): live cloud read, owner-app matched 2026-11-17.",
+    description: "Estimated battery life in seconds (1313): live cloud read, matched the Eufy app.",
   },
   /**
    * How much light the solar panel is currently harvesting. A bare `scalar` on purpose: only the zero

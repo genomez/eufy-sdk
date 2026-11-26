@@ -55,7 +55,7 @@ export interface RtcSessionOptions extends RtcSignalingOptions {
   createSignaling?: (opts: RtcSignalingOptions) => RtcSignalingClient;
   createPeer?: (opts: RtcPeerOptions) => RtcPeer;
   authTimeoutMs?: number;
-  /** Time after a call grant to receive the remote SDP offer. Default 3000 ms; 0 disables. */
+  /** Time after a call grant to receive the remote SDP offer. Defaults to 0 ms (disabled). */
   offerWaitMs?: number;
   /** How many `486`/`408` retries before giving up. */
   maxCallRetries?: number;
