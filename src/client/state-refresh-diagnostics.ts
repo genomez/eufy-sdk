@@ -8,6 +8,7 @@ export type StateRefreshTrigger = "startup" | "scheduled" | "cloud_poll";
 
 /** One completed sweep, retaining initiator and joined caller counts. */
 export interface StateRefreshSweepEvidence {
+  acquisitionIds: number[];
   startedAtMs: number;
   finishedAtMs: number;
   trigger: StateRefreshTrigger;
@@ -21,6 +22,8 @@ export interface StateRefreshSweepEvidence {
 
 /** A client operation can fail after a successful transport exchange. */
 export interface StateRefreshOperationEvidence {
+  acquisitionId?: number;
+  parameters?: number;
   startedAtMs: number;
   finishedAtMs: number;
   phase: "validation" | "transport" | "processing";

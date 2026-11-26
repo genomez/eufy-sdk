@@ -202,11 +202,15 @@ describe("described actions — what a stateful one reflects", () => {
    *
    * `available`-gated members are excluded: the gates are MUTUALLY EXCLUSIVE (audio's camera half and
    * its HomeBase half), so no single ctx installs both and `built()` can only ever be one device.
+   * The default fixture has no model or parent, so check conditional write-only status in that context.
    */
   it.each(
     MODULES.flatMap((mod) =>
       Object.entries(mod.members ?? {})
-        .filter(([, m]) => "write" in m && m.write && !m.writeOnly && !m.unverified && !("available" in m))
+        .filter(
+          ([, m]) =>
+            "write" in m && m.write && !m.writeOnly && !m.writeOnlyFor?.({}) && !m.unverified && !("available" in m),
+        )
         .map(([name, m]) => ({ mod, name, member: m as { writeAs?: string } })),
     ),
   )("$mod.capability.$name derives a setter that reflects itself", ({ mod, name, member }) => {

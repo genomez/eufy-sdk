@@ -22,6 +22,7 @@ describe("framing diagnostics", () => {
       duplicateFragments: 1,
       completedFrames: 0,
       pendingFrames: 1,
+      pendingFragments: 1,
       bufferedBytes: 5,
     });
     const detached = r.getDiagnostics();
@@ -195,7 +196,7 @@ describe("framing diagnostics", () => {
     const delivered = vi.fn();
     const bare = Buffer.from("XZYHsynthetic-bare-frame");
     f.recvPacket(bare);
-    expect(Object.values(f.getDiagnostics())).toEqual(Array(16).fill(0));
+    expect(Object.values(f.getDiagnostics())).toEqual(Array(17).fill(0));
     await f.init(vi.fn(), delivered);
     try {
       f.recvPacket(bare);
@@ -222,13 +223,14 @@ describe("framing diagnostics", () => {
         barePackets: 1,
         completedFrames: 1,
         pendingFrames: 0,
+        pendingFragments: 1,
         bufferedBytes: 0,
       });
       f.recvPacket(bare);
       f.destroy();
       expect(f.getDiagnostics()).toEqual(final);
       await f.init(vi.fn(), delivered);
-      expect(Object.values(f.getDiagnostics())).toEqual(Array(16).fill(0));
+      expect(Object.values(f.getDiagnostics())).toEqual(Array(17).fill(0));
     } finally {
       f.destroy();
     }

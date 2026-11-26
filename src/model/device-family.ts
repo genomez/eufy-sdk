@@ -127,6 +127,12 @@ export const isHomeBase = (ctx: FamilyContext): boolean => has(HOMEBASE_TYPES, c
 /** HomeBase S1, identified by its vendor type or the explicit T9000 station model family. */
 export const isStation9000 = (ctx: FamilyContext): boolean =>
   ctx.deviceType === DeviceType.STATION_9000 || /^T9000/i.test(ctx.model ?? "");
+/** The exact doorbell and station models verified together. */
+export const isT8214OnT9000 = (model?: string, stationModel?: string): boolean =>
+  model?.toUpperCase() === "T8214" && stationModel?.toUpperCase() === "T9000";
+/** The exact camera and station models with verified station privacy. */
+export const isT8416OnT9000 = (model?: string, stationModel?: string): boolean =>
+  model?.toUpperCase() === "T8416" && stationModel?.toUpperCase() === "T9000";
 /** Wired doorbell (DeviceType.DOORBELL). */
 export const isWiredDoorbell = (ctx: FamilyContext): boolean => ctx.deviceType === DeviceType.DOORBELL;
 

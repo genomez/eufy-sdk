@@ -357,7 +357,7 @@ describe("event person table probe", () => {
       else if (cause === "information_tainted") {
         owner.informationTainted = true;
         owner.leases = 1;
-      } else if (cause === "renewal_soon") owner.refreshRetryAtMs = Date.now() + 8_000;
+      } else if (cause === "renewal_soon") owner.refreshRetry = { dueAtMonotonicMs: performance.now() + 8_000 };
       else f.changeAccount();
       invokeProbe(router);
       await tick();

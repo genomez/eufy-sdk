@@ -191,13 +191,13 @@ describe("recording admission without station side effects", () => {
     [
       "retry deadline",
       (s: any) => {
-        s.refreshRetryAtMs = s.connectedAtMs + performance.now() - s.connectedAtMonotonicMs + 13_000;
+        s.refreshRetry = { dueAtMonotonicMs: performance.now() + 13_000, busyCooldown: false };
       },
     ],
     [
       "busy cooldown deadline",
       (s: any) => {
-        s.refreshBusyCooldownAtMs = s.connectedAtMs + performance.now() - s.connectedAtMonotonicMs + 12_999;
+        s.refreshRetry = { dueAtMonotonicMs: performance.now() + 12_999, busyCooldown: true };
       },
     ],
   ] as const)("refuses %s with zero send", async (_name, mutate) => {
@@ -277,6 +277,16 @@ describe("recording admission without station side effects", () => {
     });
     expect(f.session.sent).toHaveLength(0);
   });
+
+  it("reserves the armed renewal when the configured interval changes before it fires", async () => {
+    const f = await fixture({ sessionRefreshMs: 70_000 });
+    expect(internal(f.router).sessions.get(station).refreshTimer).toBeDefined();
+    Reflect.get(f.router, "deps").sessionRefreshMs = 120_000;
+    f.session.accept = false;
+    expect(await f.router.readRecordingCatalog(scope)).toEqual({ status: "deferred", reason: "renewal_due" });
+    expect(f.session.sent).toHaveLength(0);
+  });
+
   it("denies cached lifecycle, scheduled sweep, correction and report-refresh holds", async () => {
     const f = await fixture();
     f.forbid();

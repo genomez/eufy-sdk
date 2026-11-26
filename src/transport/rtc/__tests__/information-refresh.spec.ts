@@ -4,9 +4,25 @@ import { describe, expect, it, vi } from "vitest";
 import type { EufyDevice } from "../../../core/types.js";
 import { RtcCommandRouter, type RtcCommandRouterDeps } from "../command-router.js";
 import { buildPortalHeader, parsePortalHeader } from "../portal-packet.js";
+import { PtcsFramer, packetize } from "../ptcs-framer.js";
+import { InformationReadEvidence, type InformationExchangeEvidence } from "../read-diagnostics.js";
 import type { RtcSession, RtcSessionOptions } from "../session.js";
 
 const SN = "T9000P0000000001";
+
+it("reports the peak pending-fragment gauge across failed exchanges", () => {
+  const evidence = new InformationReadEvidence();
+  const exchange = { attempted: true, outcome: "timeout", otherCommandFrames: 3 } as InformationExchangeEvidence;
+  for (const pendingFragments of [2, 2, 1]) {
+    evidence.record(exchange, { sendToAckMs: 1, ackToFinishMs: 5, wrappedSeen: true, pendingFragments });
+  }
+  expect(evidence.snapshot().missedReplies).toMatchObject({
+    failedOtherCommandFrames: 9,
+    failedPendingFragments: 2,
+    recentFailures: [{ pendingFragments: 2 }, { pendingFragments: 2 }, { pendingFragments: 1 }],
+  });
+});
+
 const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const info = (command = 1103, value: unknown = { params: [] }) => {
   const body = Buffer.from(JSON.stringify(value));
@@ -217,6 +233,104 @@ describe("RTC information refresh", () => {
     session.emit("commandData", info(1103, { payload: JSON.stringify({ db_bypass_str: [] }) }), 3);
     await pending;
     router.close();
+  });
+
+  it.each(["timeout", "close"])("records missed replies and pending fragments at %s", async (end) => {
+    const { router, session } = await prepared({ ackTimeoutMs: 25 });
+    const framer = new PtcsFramer();
+    await framer.init(vi.fn(), vi.fn());
+    const pending = packetize(info(), { frameId: 1, payloadBytes: 6 });
+    const snapshot = vi.fn(() => ({ framing: framer.getDiagnostics() }));
+    Object.assign(session, { getTransportDiagnostics: snapshot });
+    const wrapped = info(1351, { cmd: 1103, payload: { params: [] } });
+    session.onSend = (packet) => {
+      session.ack(packet);
+      session.emit("commandData", wrapped, 3);
+      session.emit("commandData", wrapped, 3);
+      session.emit("commandData", info(1350), 3);
+      framer.recvPacket(pending[0]!);
+      framer.recvPacket(pending[1]!);
+      if (end === "close") {
+        framer.destroy();
+        session.close();
+      }
+    };
+    try {
+      await expect(router.refreshInformation(SN)).rejects.toThrow(end === "close" ? /closed/ : /response timed out/);
+      expect(snapshot).toHaveBeenCalledTimes(1);
+      expect(router.getReadDiagnostics().missedReplies).toEqual({
+        wrappedInformationExchanges: 1,
+        failedOtherCommandFrames: 3,
+        failedPendingFragments: 2,
+        recentFailures: [
+          {
+            sendToAckMs: expect.any(Number),
+            ackToFinishMs: expect.any(Number),
+            wrappedSeen: true,
+            otherCommandFrames: 3,
+            pendingFragments: 2,
+          },
+        ],
+      });
+    } finally {
+      framer.destroy();
+      router.close();
+    }
+  });
+
+  it("qualifies the exact notify envelope without treating it as an active response", async () => {
+    const { router, session } = await prepared();
+    const wrapped = info(1351, { cmd: 1103, payload: { params: [] } });
+    try {
+      session.emit("commandData", wrapped, 3);
+      session.onSend = (packet) => {
+        session.ack(packet);
+        session.emit("commandData", wrapped, 1);
+        session.emit("commandData", info(1351, { cmd: "1103", payload: { params: [] } }), 3);
+        session.emit("commandData", info(1351, { cmd: 1103, payload: { params: [null] } }), 3);
+        session.emit("commandData", info(), 3);
+      };
+      await router.refreshInformation(SN);
+      expect(router.getReadDiagnostics().missedReplies.wrappedInformationExchanges).toBe(0);
+
+      session.onSend = (packet) => {
+        session.ack(packet);
+        session.emit("commandData", wrapped, 3);
+        session.emit("commandData", info(), 3);
+      };
+      expect((await router.refreshInformation(SN)).frame.commandId).toBe(1103);
+      expect(router.getReadDiagnostics().missedReplies).toEqual({
+        wrappedInformationExchanges: 1,
+        failedOtherCommandFrames: 0,
+        failedPendingFragments: 0,
+        recentFailures: [],
+      });
+    } finally {
+      router.close();
+    }
+  });
+
+  it("retains the last five attempted failures and detaches snapshots", async () => {
+    const { router, sessions } = setup();
+    try {
+      for (let i = 0; i < 7; i++) {
+        const lease = await router.sessionFor(SN);
+        lease.release();
+        const session = sessions.at(-1)!;
+        session.onSend = (packet) => {
+          for (let j = 0; j < i; j++) session.emit("commandData", info(1350), 3);
+          session.ack(packet, { error: 1 });
+        };
+        await expect(router.refreshInformation(SN)).rejects.toThrow(/request rejected/);
+      }
+      const evidence = router.getReadDiagnostics().missedReplies;
+      expect(evidence.failedOtherCommandFrames).toBe(21);
+      expect(evidence.recentFailures.map((row) => row.otherCommandFrames)).toEqual([2, 3, 4, 5, 6]);
+      evidence.recentFailures[0]!.otherCommandFrames = 99;
+      expect(router.getReadDiagnostics().missedReplies.recentFailures[0]!.otherCommandFrames).toBe(2);
+    } finally {
+      router.close();
+    }
   });
 
   it.each(["ack-only", "info-only", "rejected", "send-throw", "send-false", "close"])(
@@ -500,6 +614,40 @@ describe("information frame classification", () => {
 });
 
 describe("complete information operation evidence", () => {
+  it("links a scheduled read and two queued joiners to the one transmitted exchange", async () => {
+    const { router, session } = await prepared();
+    try {
+      session.onSend = (packet) => {
+        session.ack(packet);
+        session.emit("commandData", info(), 3);
+      };
+      const [scheduled, cloud, guard] = await Promise.all([
+        router.refreshInformation(SN, { source: "scheduled", notBeforeMonotonicMs: performance.now() + 25 }),
+        router.refreshInformation(SN, { source: "cloud_poll" }),
+        router.refreshInformation(SN, { source: "guard_confirmation" }),
+      ]);
+      const acquisitionId = scheduled.acquisitionId;
+      expect(acquisitionId).toBeGreaterThan(0);
+      expect(cloud.acquisitionId).toBe(acquisitionId);
+      expect(guard.acquisitionId).toBe(acquisitionId);
+      expect(session.sent).toHaveLength(1);
+      const evidence = router.getReadDiagnostics();
+      expect(evidence.readEpoch).toMatch(/^[a-f0-9-]{36}$/);
+      expect(evidence.recent).toMatchObject([{ acquisitionId, source: "scheduled", outcome: "success" }]);
+      expect(evidence.operations).toMatchObject([
+        { acquisitionId, source: "scheduled", joined: false, outcome: "success" },
+        { acquisitionId, source: "cloud_poll", joined: true, outcome: "success" },
+        { acquisitionId, source: "guard_confirmation", joined: true, outcome: "success" },
+      ]);
+      const next = await router.refreshInformation(SN, { source: "guard_recovery" });
+      expect(next.acquisitionId).toBeGreaterThan(acquisitionId!);
+      expect(router.getReadDiagnostics().readEpoch).toBe(evidence.readEpoch);
+      expect(session.sent).toHaveLength(2);
+    } finally {
+      router.close();
+    }
+  });
+
   it("marks only the exact local acquisition deadline once after closing the unready session", async () => {
     vi.useFakeTimers();
     try {

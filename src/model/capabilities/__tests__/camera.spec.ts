@@ -203,6 +203,7 @@ describe("camera capability module", () => {
       "streamingQuality",
       "recordingQuality",
       "antiTheftDetection",
+      "privacy",
       "statusLed",
     ]);
   });
@@ -853,8 +854,8 @@ const _wifiRssi: Exact<typeof cam.wifiRssi, number | undefined> = true;
 const _noWifiSetter: Exact<"setWifiRssi" extends keyof CameraActions ? true : false, false> = true;
 const _watermark: Exact<typeof cam.watermark, number | undefined> = true;
 
-// Write-only: a setter and no getter, because the device never reports privacy state back.
-const _noPrivacyGetter: Exact<"privacy" extends keyof CameraActions ? true : false, false> = true;
+// The getter is installed only with a qualified model and a reported value.
+const _privacy: Exact<typeof cam.privacy, boolean | undefined> = true;
 const _setPrivacy: Exact<Parameters<typeof cam.setPrivacy>[0], boolean> = true;
 const _statusLed: Exact<typeof cam.statusLed, boolean | undefined> = true;
 const _setStatusLedOptional: Exact<undefined extends typeof cam.setStatusLed ? true : false, true> = true;
@@ -884,7 +885,7 @@ export const _surfaceAssertions = [
   _wifiRssi,
   _noWifiSetter,
   _watermark,
-  _noPrivacyGetter,
+  _privacy,
   _setPrivacy,
   _statusLed,
   _setStatusLedOptional,

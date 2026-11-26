@@ -29,6 +29,12 @@ import { EventEmitter } from "node:events";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { noopLogger, type Logger } from "../../core/logger.js";
 import { withoutTokenEcho } from "../token-echo.js";
+import {
+  fetchNetworkCause,
+  SignalingBoundaryRecorder,
+  type RtcNetworkCauseCode,
+  type RtcSignErrorClass,
+} from "./signaling-boundary-diagnostics.js";
 
 export type RtcRegionShard = "eu-pr" | "ie-pr" | "us-pr";
 
@@ -76,6 +82,7 @@ export interface RtcWsEnvelope {
 /** Inner message (the envelope's `data`, JSON-parsed). */
 export interface RtcInnerMessage {
   code?: number;
+  status?: number;
   action?: number;
   sessionId?: string;
   sn?: string;
@@ -95,6 +102,8 @@ export interface SignalingSocketEvent {
   data?: unknown;
   code?: number;
   reason?: string;
+  wasClean?: boolean;
+  error?: unknown;
 }
 
 export interface SignalingSocket {
@@ -200,12 +209,15 @@ export function sessionAccount(channelId: number, adminUserId: string, ts: numbe
 const WS_OPEN = 1;
 
 export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
+  /** @internal Finite boundary observations shared with the owning session. */
+  readonly boundaryDiagnostics = new SignalingBoundaryRecorder();
   private ws?: SignalingSocket;
   private sign?: string;
   private keepalive?: NodeJS.Timeout;
   private readonly pendingSigns = new Set<AbortController>();
   private cancelConnect?: () => void;
   private generation = 0;
+  private socketErrorObserved = false;
   private readonly smartHost: string;
   private readonly wsRegion: string;
   private readonly source: string;
@@ -251,11 +263,21 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
 
   /** Step 1 — the sign blob the socket and every auth message carry. */
   async fetchSign(): Promise<string> {
+    const diagnostic = this.boundaryDiagnostics.startSign();
     const timeoutMs = this.opts.signTimeoutMs ?? 15_000;
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("Invalid RTC sign timeout");
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      this.boundaryDiagnostics.finishSign(diagnostic, "unknown");
+      throw new Error("Invalid RTC sign timeout");
+    }
     const controller = new AbortController();
     this.pendingSigns.add(controller);
-    const timer = setTimeout(() => controller.abort(new Error("RTC sign timeout")), timeoutMs);
+    const timer = setTimeout(() => {
+      this.boundaryDiagnostics.finishSign(diagnostic, "local_timer");
+      controller.abort(new Error("RTC sign timeout"));
+    }, timeoutMs);
+    let errorClass: RtcSignErrorClass = "unknown";
+    let causeCode: RtcNetworkCauseCode | null = null;
+    let receivedResponse = false;
     try {
       const res = await this.fetchImpl(this.signUrl, {
         signal: controller.signal,
@@ -268,15 +290,24 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
           Origin: PORTAL_ORIGIN,
         },
       });
+      receivedResponse = true;
+      this.boundaryDiagnostics.observeSignResponse(diagnostic, res);
       controller.signal.throwIfAborted();
       let body: { code?: number; data?: string; msg?: string } = {};
       try {
         body = (await res.json()) as typeof body;
-      } catch {
+      } catch (error) {
         controller.signal.throwIfAborted();
+        causeCode = fetchNetworkCause(error);
       }
       controller.signal.throwIfAborted();
-      if (!res.ok || body.code !== 0 || !body.data) {
+      const apiRejected = this.boundaryDiagnostics.observeSignBody(diagnostic, body);
+      const ok = res.ok;
+      if (!ok) errorClass = "http_status";
+      else if (causeCode !== null) errorClass = "fetch_network";
+      else if (apiRejected) errorClass = "api_code";
+      else if (!diagnostic.result.signBodyValid) errorClass = "invalid_body";
+      if (!ok || body.code !== 0 || !body.data) {
         throw new RtcSignError(
           `RTC sign refused: HTTP ${res.status} ${withoutTokenEcho(body.msg ?? "").replaceAll(this.opts.stationSn, "<redacted>")}`.trim(),
           res.status,
@@ -284,7 +315,15 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
         );
       }
       this.sign = body.data;
+      this.boundaryDiagnostics.finishSign(diagnostic, null);
       return body.data;
+    } catch (error) {
+      if (!receivedResponse) {
+        causeCode = fetchNetworkCause(error);
+        if (causeCode !== null) errorClass = "fetch_network";
+      }
+      this.boundaryDiagnostics.finishSign(diagnostic, errorClass, causeCode);
+      throw error;
     } finally {
       clearTimeout(timer);
       this.pendingSigns.delete(controller);
@@ -305,9 +344,22 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
     };
   }
 
+  /** Compares a message scope against this socket's sign without exposing the sign. */
+  matchesSessionSign(value: unknown): boolean | null {
+    return typeof value === "string" && value.length > 0 && typeof this.sign === "string" && this.sign.length > 0
+      ? value === this.sign
+      : null;
+  }
+
+  /** A WebSocket error was observed on the current or most recently closed socket. */
+  get hadSocketError(): boolean {
+    return this.socketErrorObserved;
+  }
+
   /** Step 2 — open the socket and send the first auth; resolves on `open`. */
   async connect(): Promise<void> {
     if (this.ws) return;
+    this.socketErrorObserved = false;
     const generation = this.generation;
     const sign = this.sign ?? (await this.fetchSign());
     if (generation !== this.generation) throw new Error("RTC signaling closed");
@@ -315,13 +367,22 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
     const timeoutMs = this.opts.connectTimeoutMs ?? 15_000;
     this.logger.debug("[rtc] signalling connect");
     await new Promise<void>((resolve, reject) => {
-      const ws = this.createSocket(this.wsUrl, { protocols, origin: PORTAL_ORIGIN });
+      const diagnostic = this.boundaryDiagnostics.startWebSocket();
+      let ws: SignalingSocket;
+      try {
+        ws = this.createSocket(this.wsUrl, { protocols, origin: PORTAL_ORIGIN });
+      } catch (error) {
+        this.boundaryDiagnostics.failWebSocket(diagnostic, "socket_create", error);
+        throw error;
+      }
       this.ws = ws;
       const timer = setTimeout(() => {
+        this.boundaryDiagnostics.failWebSocket(diagnostic, "local_timer");
         reject(new Error(`RTC signalling connect timeout after ${timeoutMs}ms`));
         this.close();
       }, timeoutMs);
       this.cancelConnect = () => {
+        this.boundaryDiagnostics.failWebSocket(diagnostic, "local_cancel");
         clearTimeout(timer);
         reject(new Error("RTC signaling closed"));
       };
@@ -343,7 +404,12 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
         void this.handleWireMessage(ev.data);
       });
       ws.addEventListener("close", (ev) => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws) {
+          this.boundaryDiagnostics.observeWebSocketClose(diagnostic, ev);
+          return;
+        }
+        this.boundaryDiagnostics.failWebSocket(diagnostic, opened ? "closed_after_open" : "closed_before_open");
+        this.boundaryDiagnostics.observeWebSocketClose(diagnostic, ev);
         clearTimeout(timer);
         this.cancelConnect = undefined;
         this.stopKeepalive();
@@ -356,6 +422,8 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
       });
       ws.addEventListener("error", (ev) => {
         if (this.ws !== ws) return;
+        this.socketErrorObserved = true;
+        this.boundaryDiagnostics.failWebSocket(diagnostic, "socket_error", ev);
         clearTimeout(timer);
         const detail = (ev as { error?: { message?: string; code?: string }; message?: string } | undefined) ?? {};
         const cause = detail.error?.message ?? detail.error?.code ?? detail.message ?? "";
@@ -431,6 +499,7 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
 
   close(): void {
     this.generation++;
+    this.boundaryDiagnostics.cancelSign();
     for (const controller of this.pendingSigns) controller.abort(new Error("RTC signaling closed"));
     this.pendingSigns.clear();
     this.cancelConnect?.();
@@ -451,6 +520,7 @@ export class RtcSignalingClient extends EventEmitter<RtcSignalingEvents> {
       if (!this.isOpen) return;
       try {
         this.sendAuth();
+        this.boundaryDiagnostics.recordAuthResend();
       } catch {
         this.logger.warn("[rtc] signalling keepalive failed");
       }

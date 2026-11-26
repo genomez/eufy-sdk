@@ -3,9 +3,9 @@ import { dispatchParameterCommand } from "../parameter-writes.js";
 import { compositeConfigs, configObject, parameterCommand } from "./config-value.js";
 import { asBool, clamp } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
-import { isFloodLight, isStation9000, WALL_LIGHT_TYPES } from "../device-family.js";
+import { isFloodLight, isStation9000, isT8214OnT9000, WALL_LIGHT_TYPES } from "../device-family.js";
 import { setScalar, setJson, setPayload } from "./access.js";
-import type { CapabilityModule, CapabilityActions, CommandContext } from "./types.js";
+import type { AvailabilityContext, CapabilityModule, CapabilityActions, CommandContext } from "./types.js";
 import { memberWrite, propertiesOf, writeRoutable, type Members, type Surface, type MemberDeps } from "./members.js";
 import type { Command } from "../../core/contracts.js";
 
@@ -44,7 +44,7 @@ function decodeLightSwitch(raw: string | number | boolean): boolean | string {
  * generated `transport/p2p/commands.ts`).
  */
 export const LIGHT_CMD = {
-  /** Spotlight momentary on/off; `{time,type,value}` under 1700. ✅ Verified via P2P state readback (3/3). */
+  /** Manual light on/off; frame shape varies by device and station. */
   FLOODLIGHT_SWITCH: 1400,
   /**
    * Spotlight brightness 1..100. ✅ SOLVED & verified live (T8425 + T8124): direct-binary command,
@@ -168,7 +168,14 @@ function autoSpotlightCommand(on: boolean, ctx: CommandContext, opts: AutoSpotli
  * The switch WIRE is a vendor-family trait no reported param distinguishes (a T8425 and a T8442
  * both report 1400 yet send it differently — T8442 confirmed int-string by live capture).
  */
-function lightSwitchWire(ctx: CommandContext): "json" | "int-string" | undefined {
+function lightSwitchWire(ctx: AvailabilityContext): "json" | "int-string" | "int-string-device-channel" | undefined {
+  if (isT8214OnT9000(ctx.model, ctx.stationModel)) {
+    return ctx.homeBaseAttached === true &&
+      ctx.channelIsUnambiguous === true &&
+      ctx.paramIds?.has(LIGHT_CMD.FLOODLIGHT_SWITCH)
+      ? "int-string-device-channel"
+      : undefined;
+  }
   const t = ctx.deviceType;
   if (t === undefined) return undefined;
   if (LIGHT_SWITCH_JSON_TYPES.has(t)) return "json";
@@ -213,6 +220,15 @@ function switchCommand(on: boolean, ctx: CommandContext): Command | undefined {
   switch (lightSwitchWire(ctx)) {
     case "json":
       return setJson(LIGHT_CMD.FLOODLIGHT_SWITCH, { time: 0, type: 2, value: on ? 1 : 0 }, ctx);
+    case "int-string-device-channel":
+      // Live ON/OFF and fresh 1400 reads verified this layout on T8214 through T9000.
+      return {
+        kind: "p2p-int-string",
+        cmd: LIGHT_CMD.FLOODLIGHT_SWITCH,
+        value: on ? 1 : 0,
+        valueSub: ctx.channel,
+        channel: ctx.channel,
+      };
     case "int-string":
       // Firmware pins these families to the level-1 int+string frame for 1400.
       return setScalar(LIGHT_CMD.FLOODLIGHT_SWITCH, on ? 1 : 0, ctx, "int-string");
@@ -426,16 +442,18 @@ export const LIGHT_MEMBERS = {
   isOn: {
     param: LIGHT_CMD.FLOODLIGHT_SWITCH,
     property: "light",
-    writeAvailable: (ctx) =>
-      !isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel }) ||
-      LIGHT_SWITCH_JSON_TYPES.has(ctx.deviceType ?? -1),
+    writeAvailable: (ctx) => {
+      if (!isStation9000({ deviceType: ctx.stationDeviceType, model: ctx.stationModel })) return true;
+      const wire = lightSwitchWire(ctx);
+      return wire === "json" || wire === "int-string-device-channel";
+    },
     type: "bool",
     kind: "boolean",
     coerce: decodeLightSwitch,
     provenance: "verified",
     description:
-      "Light on/off (1400) — lit right now, not a setting: it follows whichever client is streaming. " +
-      "Verified via P2P state readback (3/3); session-scoped behaviour measured live on a T8170.",
+      "Current light state (1400). Session-scoped behaviour was measured on T8170. " +
+      "Manual spotlight writes and state readback were verified on T8214 attached to T9000.",
     observation: {
       event: "lightChanged",
       passiveReadback: true,

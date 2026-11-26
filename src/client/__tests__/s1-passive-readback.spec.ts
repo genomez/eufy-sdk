@@ -43,7 +43,7 @@ class HeldAckSession extends EventEmitter {
 }
 
 /** Real model binding and facade routing against an entirely synthetic cached account. */
-function fixture(parent: string | null = "T9000", unrelatedS1 = false) {
+function fixture(parent: string | null = "T9000", unrelatedS1 = false, doorbell = false) {
   const eufy = new EufyMega({
     email: "test@example.com",
     password: "synthetic",
@@ -54,8 +54,9 @@ function fixture(parent: string | null = "T9000", unrelatedS1 = false) {
   });
   const client = eufy as any;
   const params = { 1400: "0" };
-  const type = parent === null ? 46 : 47;
-  const model = parent === null ? "T8442" : "T8425";
+  const type = doorbell ? 94 : parent === null ? 46 : 47;
+  const model = doorbell ? "t8214" : parent === null ? "T8442" : "T8425";
+  const channel = doorbell ? 9 : 2;
   client.registry.devices = [
     ...(parent ? [{ sn: STATION, model: parent, params: {}, raw: {} }] : []),
     {
@@ -65,15 +66,20 @@ function fixture(parent: string | null = "T9000", unrelatedS1 = false) {
       params,
       api: "mega",
       category: "eufy_security",
-      raw: { device_channel: 2, device_type: type, ...(parent ? { parent_sn: STATION } : {}) },
+      raw: { device_channel: channel, device_type: type, ...(parent ? { parent_sn: STATION } : {}) },
     },
     ...(unrelatedS1 ? [{ sn: "T9000P0000000099", model: "T9000", params: {}, raw: {} }] : []),
   ];
-  const device = Device.fromRecord(CAMERA, { model, deviceType: type, category: "eufy_security", params });
+  const record = { model, deviceType: type, category: "eufy_security", params, ...(parent && { parentSn: STATION }) };
+  const device = Device.fromRecord(CAMERA, record);
+  if (doorbell)
+    vi.spyOn(client.registry, "record").mockResolvedValue({ ...record, paramUpdatedAt: {}, dpParams: {} });
   client.liveDevices.set(CAMERA, new WeakRef(device));
   client.boundParamIds.set(CAMERA, new Set([1400]));
   device.bindActions(
-    { channel: 2, codec: "camera", deviceType: type, paramIds: new Set([1400]) },
+    doorbell
+      ? client.contextForRecord(CAMERA, record)
+      : { channel, codec: "camera", deviceType: type, paramIds: new Set([1400]) },
     client.commandSinkFor(CAMERA),
   );
   const rtc = vi.spyOn(client.rtc, "dispatchCommand").mockResolvedValue(undefined);
@@ -98,6 +104,47 @@ afterEach(() => {
 });
 
 describe("S1 passive readback boundaries", () => {
+  it("sends T8214 ON and OFF on its roster channel and reads station information after each ACK", async () => {
+    vi.useFakeTimers();
+    const f = fixture("t9000", false, true);
+    const session = new HeldAckSession();
+    const reports: unknown[] = [];
+    f.eufy.on("propertiesObserved", (report) => reports.push(report));
+    f.rtc.mockRestore();
+    f.client.rtc.deps.identity = () => ({ authToken: "synthetic", userId: "fixture" });
+    f.client.rtc.deps.shard = () => "ie-pr";
+    f.client.rtc.deps.createSession = () => session;
+    try {
+      const light = f.device.light!()!;
+      expect(f.device.properties.find((p) => p.name === "light")?.writable).toBe(true);
+      for (const [index, enabled] of [true, false].entries()) {
+        const write = f.eufy.setProperty(CAMERA, "light", enabled);
+        await vi.advanceTimersByTimeAsync(0);
+        const packet = session.packets[index * 2]!;
+        expect(parsePortalHeader(packet)).toMatchObject({ commandId: 1400, channel: 9, paramLength: 136 });
+        expect(packet.readUInt32LE(16)).toBe(9);
+        expect(packet.readUInt32LE(20)).toBe(Number(enabled));
+        session.ack(packet);
+        await write;
+        expect(light.isOn).toBe(!enabled);
+        expect(reports).toHaveLength(index);
+        const info = session.packets[index * 2 + 1]!;
+        expect(parsePortalHeader(info)).toMatchObject({ commandId: 1103, channel: 255 });
+        session.ack(info);
+        const body = Buffer.from(
+          JSON.stringify({ params: [{ channel: 9, param_type: 1400, param_value: Number(enabled) }] }),
+        );
+        session.emit("commandData", Buffer.concat([buildPortalHeader(1103, body.length, 255, 0), body]), 3);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(light.isOn).toBe(enabled);
+        expect(reports.at(-1)).toMatchObject({ deviceSn: CAMERA, source: "rtc", properties: { light: enabled } });
+      }
+      expect(f.p2p).not.toHaveBeenCalled();
+    } finally {
+      await f.eufy.disconnect();
+    }
+  });
+
   it("keeps held wire ACKs serialized after bypassing semantic convergence", async () => {
     vi.useFakeTimers();
     const f = fixture();

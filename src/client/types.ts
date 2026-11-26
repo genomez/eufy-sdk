@@ -131,6 +131,8 @@ export interface EufyMegaOptions extends MegaClientConfig {
     /** Whole command deadline, including connection and queue waiting; defaults to 20 seconds. */
     commandTimeoutMs?: number;
     connectTimeoutMs?: number;
+    /** Time after the station grants a call to receive the remote SDP offer. Default 3000 ms; 0 disables. */
+    offerWaitMs?: number;
     idleCloseMs?: number;
     /** Optional age-based replacement; zero disables it (default), otherwise 30–600 seconds. */
     sessionRefreshMs?: number;

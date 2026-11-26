@@ -4,6 +4,7 @@ import {
   isIndoorPanTiltS350,
   isOutdoorPanTilt,
   isFloodLight,
+  isT8416OnT9000,
   isWiredDoorbell,
 } from "../device-family.js";
 import { DeviceType } from "../device-types.js";
@@ -11,6 +12,13 @@ import { DeviceType } from "../device-types.js";
 const ctx = (deviceType?: number, model?: string) => ({ deviceType, model });
 
 describe("device-family — classification", () => {
+  it("matches the exact T8416 and T9000 models regardless of case", () => {
+    expect(isT8416OnT9000("t8416", "t9000")).toBe(true);
+    expect(isT8416OnT9000("T8416", "T9000A")).toBe(false);
+    expect(isT8416OnT9000("T8425", "T9000")).toBe(false);
+    expect(isT8416OnT9000(undefined, "T9000")).toBe(false);
+  });
+
   it("isIndoorCamera covers indoor variants incl. PT / S350 / mini", () => {
     expect(isIndoorCamera(ctx(DeviceType.INDOOR_PT_CAMERA))).toBe(true); // 31 (T8410)
     expect(isIndoorCamera(ctx(DeviceType.INDOOR_COST_DOWN_CAMERA))).toBe(true); // mini

@@ -1,5 +1,6 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-16. */
 import { CusPushEvent } from "../push-events.js";
+import { isStation9000 } from "../device-family.js";
 import { asBool } from "../../core/util.js";
 import { isCameraCodec, setStationScalar, setPayload, setScalar } from "./access.js";
 import type { AvailabilityContext, CapabilityModule, CommandContext } from "./types.js";
@@ -26,6 +27,10 @@ export const BATTERY_PARAM = {
   BATTERY_TEMP: 1138,
   /** Battery health 0-100 (app `APP_CMD_DEV_BATTERY_HEALTHY_V2`). */
   BATTERY_HEALTH: 1198,
+  /** T9000 battery health percent: live cloud read, owner-app matched 2026-11-17. */
+  STATION_BATTERY_HEALTH: 1314,
+  /** T9000 estimated battery life seconds: live cloud read, owner-app matched 2026-11-17. */
+  STATION_BATTERY_LIFE_ESTIMATE: 1313,
   /** Charging-in-progress flag (app `APP_CMD_SET_POWER_CHARGE`). */
   POWER_CHARGE: 1293,
   /** Power **working mode** enum, e.g. optimal-battery / optimal-surveillance / custom (app `SET_INDOOR_POWER_MODE`). */
@@ -208,6 +213,8 @@ export const CELL_PARAMS: readonly number[] = [
   BATTERY_PARAM.BATTERY_STATUS,
   BATTERY_PARAM.BATTERY_TEMP,
   BATTERY_PARAM.BATTERY_HEALTH,
+  BATTERY_PARAM.STATION_BATTERY_HEALTH,
+  BATTERY_PARAM.STATION_BATTERY_LIFE_ESTIMATE,
   BATTERY_PARAM.POWER_CHARGE,
   BATTERY_PARAM.SOLAR_INTENSITY,
   BATTERY_PARAM.SOLAR_CONNECT_24H,
@@ -222,9 +229,8 @@ export const CELL_PARAMS: readonly number[] = [
  * with a spec holding the two lists equal — states "this read describes the cell" twice and needs a test
  * to keep the copies in step.
  *
- * A member's own `available` is composed with, never replaced: none declares one today, and a future one
- * would be about something else entirely (a family, a codec), so silently dropping it would be a gate
- * that reads as present and is not.
+ * A member's own `available` is composed with, never replaced: health excludes doorbell placeholders
+ * independently of the physical-cell gate.
  */
 function cellGated<T extends Members>(members: T): T {
   const gated = Object.entries(members).map(([name, m]) => {
@@ -462,8 +468,10 @@ export const BATTERY_MEMBERS = cellGated({
    * rescaling a number sourced only from the app's param table would be inventing precision. Read-only:
    * `apk` provenance means the id comes from the disassembled app, not from a captured toggle, so
    * nothing here establishes a write. Pairs with the `batteryAlert` HOT push.
+   * T9000-family stations have no app temperature reading; their placeholders are excluded.
    */
   temperature: {
+    available: (ctx: AvailabilityContext) => !ctx.model?.startsWith("T9000"),
     param: BATTERY_PARAM.BATTERY_TEMP,
     property: "batteryTemperature",
     type: "number",
@@ -476,22 +484,57 @@ export const BATTERY_MEMBERS = cellGated({
    * Remaining cell capacity as a percentage of new — a slow-moving ageing figure, NOT the current
    * charge (`level` is that), which is why it takes its own flat name `batteryHealth`. `apk`
    * provenance: the id is read out of the disassembled app rather than from a captured change.
+   * T8214 has no app health reading; T8217 inherits the same app family. Their 1198 placeholders
+   * are excluded by model, without discarding a reported zero on other models.
+   * T9000-family stations use 1314: live cloud read, owner-app matched 2026-11-17.
    */
   health: {
     param: BATTERY_PARAM.BATTERY_HEALTH,
+    readAvailable: (ctx: AvailabilityContext) => !isStation9000(ctx),
+    readAliases: [{ paramType: BATTERY_PARAM.STATION_BATTERY_HEALTH, available: isStation9000 }],
     property: "batteryHealth",
+    available: (ctx: AvailabilityContext) => !["T8214", "T8217"].includes(ctx.model?.trim().toUpperCase() ?? ""),
     type: "number",
     unit: "%",
     kind: "percent",
     provenance: "apk",
-    description: "Battery health 0-100 (1198 APP_CMD_DEV_BATTERY_HEALTHY_V2).",
+    min: 0,
+    max: 100,
+    coerce: (raw) => {
+      if (raw == null || typeof raw === "boolean" || (typeof raw === "string" && raw.trim() === "")) return undefined;
+      const value = Number(raw);
+      return Number.isFinite(value) && value >= 0 && value <= 100 ? value : undefined;
+    },
+    description:
+      "Battery health 0-100 on all models (1198 APP_CMD_DEV_BATTERY_HEALTHY_V2; T9000 uses 1314, " +
+      "live cloud read, owner-app matched 2026-11-17).",
+  },
+  /** T9000 remaining runtime in seconds: live cloud read, owner-app matched 2026-11-17. */
+  lifeEstimate: {
+    param: BATTERY_PARAM.STATION_BATTERY_LIFE_ESTIMATE,
+    property: "batteryLifeEstimate",
+    available: isStation9000,
+    type: "number",
+    unit: "s",
+    kind: "seconds",
+    min: 0,
+    step: 1,
+    provenance: "verified",
+    coerce: (raw) => {
+      if (raw == null || typeof raw === "boolean" || (typeof raw === "string" && raw.trim() === "")) return undefined;
+      const value = Number(raw);
+      return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    },
+    description: "Estimated battery life in seconds (1313): live cloud read, owner-app matched 2026-11-17.",
   },
   /**
    * How much light the solar panel is currently harvesting. A bare `scalar` on purpose: only the zero
    * point is established (0 = no solar input), so the SDK declares no unit and no ceiling rather than
    * publishing a percentage the wire has not been shown to be. `apk` provenance.
+   * T9000-family stations have no solar-panel input and are excluded.
    */
   solarIntensity: {
+    available: (ctx: AvailabilityContext) => !ctx.model?.startsWith("T9000"),
     param: BATTERY_PARAM.SOLAR_INTENSITY,
     type: "number",
     kind: "scalar",

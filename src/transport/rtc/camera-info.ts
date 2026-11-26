@@ -1,3 +1,5 @@
+import { PortalLinkType, type PortalResponse } from "./portal-packet.js";
+
 /** Recognize the bounded information envelope without interpreting entries or their ownership. */
 export function informationPayload(value: unknown): Record<string, unknown> | undefined {
   const candidates: unknown[] = [value];
@@ -26,4 +28,27 @@ export function informationPayload(value: unknown): Record<string, unknown> | un
       return record;
   }
   return undefined;
+}
+
+/** Qualify an information payload carried in a portal notify envelope. */
+export function wrappedInformationPayload(frame: PortalResponse): Record<string, unknown> | undefined {
+  if (frame.isResponse !== 0) return undefined;
+  if (frame.commandId !== 1351 || frame.linkType !== PortalLinkType.NOTIFY || frame.cmd !== 1103) return undefined;
+  if (!frame.data || typeof frame.data !== "object" || Array.isArray(frame.data)) return undefined;
+  const envelope = frame.data as Record<string, unknown>;
+  if (
+    !Object.hasOwn(envelope, "cmd") ||
+    typeof envelope.cmd !== "number" ||
+    !Number.isSafeInteger(envelope.cmd) ||
+    envelope.cmd !== frame.cmd ||
+    !Object.hasOwn(envelope, "payload") ||
+    Object.hasOwn(envelope, "params") ||
+    Object.hasOwn(envelope, "db_bypass_str")
+  )
+    return undefined;
+  const selected = envelope.payload;
+  if (!selected || typeof selected !== "object" || Array.isArray(selected)) return undefined;
+  if (["params", "db_bypass_str"].some((key) => key in selected && !Object.hasOwn(selected, key))) return undefined;
+  const payload = informationPayload(selected);
+  return payload === selected ? payload : undefined;
 }

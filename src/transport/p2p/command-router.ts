@@ -684,6 +684,8 @@ export class P2PCommandRouter {
         return;
       case "raw-text":
         throw new Error("Raw text writes require an RTC control transport");
+      case "set-channel-payload":
+        throw new Error("Channel payload writes require an RTC control transport");
       case "aiot-dp":
         throw new Error(`aiot-dp command (DP ${cmd.dp}) not routable over P2P: AIoT MQTT devices use the MQTT router`);
       case "mqtt-dp":

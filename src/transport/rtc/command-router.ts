@@ -40,8 +40,13 @@ import {
   ConnectionEvidenceRecorder,
   ConnectionStageRecorder,
   connectionCloseOrigin,
+  connectionDiagnosticTime,
+  finiteConnectFailure,
+  type ConnectionFailureReference,
   type ConnectionRecord,
+  type RenewalConnectionAttempt,
 } from "./connection-diagnostics.js";
+import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { projectPersonCrop, type RecentPersonCropOptions, type RecentPersonCropResult } from "./recent-person-crops.js";
 import {
@@ -70,16 +75,20 @@ import {
   type PortalResponse,
 } from "./portal-packet.js";
 import {
+  copyRenewalEvidence,
   renewalFailure,
   retainedRenewalFailure,
   type RenewalEvidence,
   type RenewalPhase,
   type RenewalFailure,
   type RenewalFailureRetention,
+  type RtcOwnerSessionEnd,
+  type RtcOwnerSessionEndCause,
+  type RtcOwnerSessionEndDiagnostics,
 } from "./renewal-diagnostics.js";
 import { markRetiredInformationRead, markRenewalInformationRead } from "./retired-information-read.js";
-import { connectionDeadline } from "./connection-deadline.js";
-import { informationPayload } from "./camera-info.js";
+import { connectionDeadline, OfferWaitTimeout, type OfferWaitEvidence } from "./connection-deadline.js";
+import { informationPayload, wrappedInformationPayload } from "./camera-info.js";
 import { RtcLive, type RtcLiveConsumer } from "./live.js";
 import { openReadableFromConsumer } from "../p2p/readable-egress.js";
 import type { Consumer } from "../p2p/shared-live-source.js";
@@ -143,8 +152,11 @@ import {
 import {
   InformationReadEvidence,
   informationReadFailure,
+  informationReadSources,
   type InformationOperationEvidence,
   type InformationExchangeOutcome,
+  type InformationReadProvenance,
+  type InformationReadSource,
   type RtcReadDiagnostics,
 } from "./read-diagnostics.js";
 
@@ -154,9 +166,18 @@ const PORTAL_CMD_CONTROL_PAYLOAD = 1700;
 /** The envelope carrying a control command's correlated JSON result. */
 const PORTAL_CMD_NOTIFY_PAYLOAD = 1351;
 
-/** Busy-only exhausted renewal cycles wait 60, 120, 240, then at most 300 seconds. */
+/** Renewal busy cooldowns wait 60, 120, 240, then at most 300 seconds. */
 export const RTC_BUSY_RENEWAL_COOLDOWN_MS = 60_000;
 export const RTC_BUSY_RENEWAL_MAX_COOLDOWN_MS = 300_000;
+
+/** Minimum start-to-start interval for a retry of a pre-open transport failure. */
+const RENEWAL_RETRY_MS = 30_000;
+/** Minimum quiet time after a pre-open transport failure. */
+const RENEWAL_TRANSPORT_RETRY_QUIET_MS = 15_000;
+/** Maximum proactive attempts per owner, including the initial attempt. */
+const RENEWAL_MAX_ATTEMPTS = 9;
+/** Do not start retries at this age, leaving room for the full replacement deadline. */
+const RENEWAL_RETRY_CUTOFF_MS = 560_000;
 
 export interface RtcIdentity {
   authToken: string;
@@ -170,6 +191,9 @@ export interface RtcIdentity {
 export interface RtcCommandRouterDeps {
   /** Schema admission injected by the facade; string-valued slots cannot accept binary scalar bodies. */
   scalarParamAllowed?: (param: number) => boolean;
+  /** Verified target and channel ownership for ordinary int-plus-string control. */
+  intStringTargetAllowed?: (device: EufyDevice, station: EufyDevice, channel: number) => boolean;
+  channelPayloadTargetAllowed?: (device: EufyDevice, station: EufyDevice, channel: number) => boolean;
   recordings?: RecordingPolicy;
   /** Cache-only lifecycle, correction and topology checks, repeated before send and commit. */
   recordingsAllowed?: (scope: RecordingReadScope) => boolean;
@@ -200,11 +224,13 @@ export interface RtcCommandRouterDeps {
    * surfaces as this router's own error rather than the caller's timeout.
    */
   connectTimeoutMs?: number;
+  /** Remote SDP offer deadline after grant. Default 3000 ms; 0 disables. */
+  offerWaitMs?: number;
   /** Maximum call retries during session setup (the session default is preserved when omitted). */
   maxCallRetries?: number;
   /** Close an idle station session after this long (default 60 s). */
   idleCloseMs?: number;
-  /** Optional proactive replacement age; permits one health-gated retry. Zero disables replacement (default). */
+  /** Optional proactive replacement age with bounded health-gated retries. Zero disables replacement (default). */
   sessionRefreshMs?: number;
   recordingTimeZone?: string;
   /** Raw command-session keepalive interval; zero or omitted disables it (default), otherwise 1–120 seconds. */
@@ -258,6 +284,10 @@ interface StationSession {
   storageCandidateOwner: { identity: RtcIdentity; accountId: string; model: string | undefined };
   session: RtcSession;
   connectionRecord: ConnectionRecord;
+  localClosing?: boolean;
+  localOpenedAtMs?: number | null;
+  wasCommandOwner?: boolean;
+  failedRenewals?: number;
   generation: number;
   lastInformationReceivedAtMs?: number;
   liveTarget?: string;
@@ -276,9 +306,12 @@ interface StationSession {
   connectedAtMonotonicMs?: number;
   /** Finite event category; the original Error is never retained. */
   lastSessionError?: RenewalFailure;
+  /** A later signaling error does not erase an observed busy reply. */
+  busySessionError?: boolean;
   /** A non-busy event prevents a later busy event from hiding a mixed failure. */
   nonBusySessionError?: boolean;
   refreshTimer?: ReturnType<typeof setTimeout>;
+  /** Deadline captured when the current renewal timer is armed. */
   refreshDueMonotonicMs?: number;
   keepalive?: {
     timer: ReturnType<typeof setInterval>;
@@ -289,16 +322,16 @@ interface StationSession {
   refreshAttempts?: number;
   /** Completed attempts before this cycle; diagnostic ordinals remain generation-wide. */
   refreshCycleStart?: number;
-  refreshBusyOnly?: boolean;
   refreshBusyCooldownMs?: number;
-  refreshBusyCooldownAtMs?: number;
-  refreshBusyFailedAtMs?: number;
-  /** Earliest second attempt after an eligible replacement failure. */
-  refreshRetryAtMs?: number;
-  /** User identity required by a retry after a lease-blocked verified replacement. */
-  refreshRetryUserId?: string;
+  /** A retry deadline and the failure boundary for a fresh read on the original session. */
+  refreshRetry?: { dueAtMonotonicMs: number; failedAtMonotonicMs: number; busyCooldown: boolean; userId?: string };
   /** Successful complete read on this generation; ACK alone is insufficient. */
-  lastInformationRead?: { startedAtMs: number; finishedAtMs: number };
+  lastInformationRead?: {
+    startedAtMs: number;
+    finishedAtMs: number;
+    startedAtMonotonicMs: number;
+    finishedAtMonotonicMs: number;
+  };
   replacement?: { controller: AbortController; candidate?: StationSession; settled: Promise<void> };
   /** Set only immediately before locally retiring a healthy owner after verified adoption. */
   renewalSuccessorGeneration?: number;
@@ -349,6 +382,8 @@ interface LiveSlot {
 /** Bounds the complete information read, including connection and queue waiting. */
 export interface InformationRefreshOptions {
   signal?: AbortSignal;
+  /** Local diagnostics for this caller. */
+  source?: InformationReadSource;
   /** Wait within the read deadline for an already running renewal before acquiring a lease. */
   waitForRenewal?: boolean;
   priority?: "late-check" | "report" | "routine";
@@ -367,6 +402,7 @@ export interface InformationRefreshResult {
   sessionGeneration?: number;
   currentAtArrival?: boolean;
   attempt?: number;
+  acquisitionId?: number;
   receivedSequence?: number;
   informationReceivedAtMs?: number;
 }
@@ -648,7 +684,10 @@ export class RtcCommandRouter {
   private readonly storageCandidateSessions = new WeakSet<StationSession>();
   private commandEvidence = new CommandEvidenceRecorder();
   private readonly readEvidence = new InformationReadEvidence();
+  private readonly readEpoch = randomUUID();
+  private nextInformationOperation = 0;
   private readonly sessions = new Map<string, StationSession>();
+  private readonly localSessions = new Map<string, Set<StationSession>>();
   private readonly lives = new Map<string, LiveSlot>();
   private readonly workOwners = new Map<string, StationWorkScheduler>();
   private nextReadAttempt = 0;
@@ -663,6 +702,8 @@ export class RtcCommandRouter {
   private epoch = 0;
   private nextSessionGeneration = 0;
   private refreshStats: RtcSessionRefreshDiagnostics = this.emptyRefreshStats();
+  private readonly renewalConnectionFailures = new WeakMap<object, ConnectionFailureReference>();
+  private readonly ownerSessionEnds: RtcOwnerSessionEndDiagnostics = { evicted: 0, recent: [] };
   private keepaliveStats: RtcKeepaliveDiagnostics;
 
   constructor(private readonly deps: RtcCommandRouterDeps) {
@@ -696,8 +737,52 @@ export class RtcCommandRouter {
     };
   }
 
+  /** Recent established owner endings, retained across router resets. */
+  getOwnerSessionEndDiagnostics(): RtcOwnerSessionEndDiagnostics {
+    return {
+      evicted: this.ownerSessionEnds.evicted,
+      recent: this.ownerSessionEnds.recent.map((entry) => ({
+        ...entry,
+        remoteHangup: entry.remoteHangup ? { ...entry.remoteHangup } : null,
+      })),
+    };
+  }
+
+  /** Ends an established owner once, before disposal callbacks can enter a second close path. */
+  private recordOwnerSessionEnd(st: StationSession, cause: RtcOwnerSessionEndCause): RtcOwnerSessionEnd | undefined {
+    if (!st.wasCommandOwner) return;
+    st.wasCommandOwner = false;
+    const endedAtMs = connectionDiagnosticTime();
+    const openedAtMs = st.localOpenedAtMs ?? null;
+    const failedRenewalCount = st.failedRenewals ?? 0;
+    const remoteHangup = cause === "remote_hangup" ? st.connectionRecord.stages?.remoteHangup : undefined;
+    const end: RtcOwnerSessionEnd = {
+      epoch: st.connectionRecord.epoch,
+      sessionGeneration: st.generation,
+      endedAtMs,
+      sessionAgeMs: endedAtMs !== null && openedAtMs !== null ? Math.max(0, endedAtMs - openedAtMs) : null,
+      cause,
+      hadFailedRenewal: failedRenewalCount > 0,
+      failedRenewalCount,
+      remoteHangup: remoteHangup ? { ...remoteHangup } : null,
+    };
+    this.ownerSessionEnds.recent.push(end);
+    if (this.ownerSessionEnds.recent.length > 16) {
+      this.ownerSessionEnds.recent.shift();
+      this.ownerSessionEnds.evicted = Math.min(Number.MAX_SAFE_INTEGER, this.ownerSessionEnds.evicted + 1);
+    }
+    return end;
+  }
+
   /** Detached counters for bounded session replacement attempts. */
   getSessionRefreshDiagnostics(): RtcSessionRefreshDiagnostics {
+    const copy = <T extends Pick<RenewalEvidence, "signalingBoundary" | "candidateConnectionFailureSequence">>(
+      row: T,
+    ): T => ({
+      ...copyRenewalEvidence(row),
+      candidateConnectionFailureSequence:
+        this.renewalConnectionFailures.get(row)?.sequence ?? row.candidateConnectionFailureSequence,
+    });
     const retention = this.refreshStats.failureRetention;
     const safeRetention =
       retention &&
@@ -712,11 +797,11 @@ export class RtcCommandRouter {
     return {
       ...this.refreshStats,
       failureRetention: safeRetention
-        ? { ...retention, recentFailures: retention.recentFailures.map((entry) => ({ ...entry })) }
+        ? { ...retention, recentFailures: retention.recentFailures.map(copy) }
         : undefined,
-      lastAttempt: this.refreshStats.lastAttempt ? { ...this.refreshStats.lastAttempt } : null,
-      lastFailure: this.refreshStats.lastFailure ? { ...this.refreshStats.lastFailure } : null,
-      recent: this.refreshStats.recent.map((entry) => ({ ...entry })),
+      lastAttempt: this.refreshStats.lastAttempt ? copy(this.refreshStats.lastAttempt) : null,
+      lastFailure: this.refreshStats.lastFailure ? copy(this.refreshStats.lastFailure) : null,
+      recent: this.refreshStats.recent.map(copy),
     };
   }
 
@@ -748,7 +833,7 @@ export class RtcCommandRouter {
 
   /** Passive, bounded information-exchange observations without connection identifiers. */
   getReadDiagnostics(): RtcReadDiagnostics {
-    return this.readEvidence.snapshot();
+    return { ...this.readEvidence.snapshot(), readEpoch: this.readEpoch };
   }
 
   /** Detached control-operation evidence; reading it starts no operation. */
@@ -1268,6 +1353,12 @@ export class RtcCommandRouter {
       (dev.raw as { device_channel?: number } | undefined)?.device_channel !== channel
     )
       throw new RangeError("RTC command channel must match the reported device channel");
+    const intStringControl = cmd.kind === "p2p-int-string";
+    if (intStringControl && !this.deps.intStringTargetAllowed?.(dev, station, channel))
+      throw new Error("RTC int-string command requires a verified target");
+    const channelPayload = cmd.kind === "set-channel-payload";
+    if (channelPayload && !this.deps.channelPayloadTargetAllowed?.(dev, station, channel))
+      throw new Error("RTC channel payload requires a verified target");
     const passiveReadback = commandObservation(cmd)?.passiveReadback === true;
     const identity = this.deps.identity();
     if (!identity) throw new Error("RTC command cannot run: not logged in");
@@ -1287,6 +1378,8 @@ export class RtcCommandRouter {
         !currentStation ||
         !RtcCommandRouter.claimsDevice(currentStation) ||
         (currentMember?.admin_user_id || currentIdentity.userId) !== adminUserId ||
+        (intStringControl && !this.deps.intStringTargetAllowed?.(currentDevice, currentStation, channel)) ||
+        (channelPayload && !this.deps.channelPayloadTargetAllowed?.(currentDevice, currentStation, channel)) ||
         (stationSn !== sn &&
           cmd.kind !== "set-payload" &&
           cmd.kind !== "set-json" &&
@@ -1367,8 +1460,9 @@ export class RtcCommandRouter {
             diagnosticDeadlineAtMs,
             passiveReadback
               ? {
+                  afterAck: intStringControl,
                   requested: (frame: PortalResponse) =>
-                    this.deps.requestsCommandReadback?.(stationSn, sn, cmd, frame) === true,
+                    !intStringControl && this.deps.requestsCommandReadback?.(stationSn, sn, cmd, frame) === true,
                   acknowledged: (error?: Error) => {
                     acknowledged = { error };
                     evidence.transportAtFinish = selectedTransportSnapshot(current.session);
@@ -1586,11 +1680,7 @@ export class RtcCommandRouter {
       return "busy";
     if (!foreground && performance.now() - (this.recordingDemandAt.get(scope.stationSn) ?? -Infinity) < READ_QUIET_MS)
       return "quiet_period";
-    const renewalEpoch =
-      st.refreshBusyCooldownAtMs ??
-      st.refreshRetryAtMs ??
-      ((this.deps.sessionRefreshMs ?? 0) ? st.connectedAtMs! + this.deps.sessionRefreshMs! : Infinity);
-    const renewalMonotonic = st.refreshDueMonotonicMs ?? st.connectedAtMonotonicMs + (renewalEpoch - st.connectedAtMs!);
+    const renewalMonotonic = st.refreshDueMonotonicMs ?? this.renewalDueMonotonicMs(st);
     if (!foreground && renewalMonotonic - performance.now() <= CATALOG_TIMEOUT_MS + RENEWAL_RESERVE_MS)
       return "renewal_due";
     this.pruneEventTableReplies();
@@ -1990,10 +2080,7 @@ export class RtcCommandRouter {
       this.storageCandidateOwnerMatches(stationSn, st);
     const controller = new AbortController();
     const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
-    const renewalAt = () =>
-      st?.refreshBusyCooldownAtMs ??
-      st?.refreshRetryAtMs ??
-      ((this.deps.sessionRefreshMs ?? 0) ? st!.connectedAtMs! + this.deps.sessionRefreshMs! : Number.POSITIVE_INFINITY);
+    const renewalAt = () => this.renewalDueMonotonicMs(st);
     const startAllowed = () =>
       continuous() &&
       opts.fresh?.() === true &&
@@ -2003,7 +2090,7 @@ export class RtcCommandRouter {
       (!st!.refreshPending || (!!opts.clip && candidate.receipt.startAttempted)) &&
       (!this.playbackProbes.has(stationSn) || (st!.leases === 1 && st!.pendingExchanges === 1)) &&
       st!.scheduler.snapshot().queued === 0 &&
-      (!!opts.clip || renewalAt() - Date.now() > deadlineMs - performance.now() + 5000);
+      (!!opts.clip || renewalAt() > deadlineMs + 5000);
     let clipUnresolved = false;
     let clipFinished = false;
     const candidate = new EventPlaybackCandidate({
@@ -2081,7 +2168,7 @@ export class RtcCommandRouter {
       () => this.lives.has(stationSn),
       () => this.playbackProbes.size,
       () => this.eventTableProbes.size,
-      () => !opts.clip && renewalAt() - Date.now() < 30000,
+      () => !opts.clip && renewalAt() - performance.now() < 30000,
       () => !startAllowed(),
     ].findIndex((blocked) => !!blocked());
     if (admission !== -1) {
@@ -2451,12 +2538,7 @@ export class RtcCommandRouter {
     if (this.playbackProbes.has(stationSn)) return refused("playback_probe");
     if (this.eventTableReplies.size + this.eventThumbReplies.size >= 16) return refused("reply_table_full");
     if (!continuity().ownerContinuous) return refused("owner_not_continuous");
-    const refreshInterval = this.deps.sessionRefreshMs ?? 0;
-    const renewalAt =
-      st.refreshBusyCooldownAtMs ??
-      st.refreshRetryAtMs ??
-      (refreshInterval ? st.connectedAtMs + refreshInterval : Number.POSITIVE_INFINITY);
-    if (renewalAt - Date.now() <= 8_000) return refused("renewal_soon");
+    if (this.renewalDueMonotonicMs(st) - performance.now() <= 8_000) return refused("renewal_soon");
     const controller = new AbortController();
     const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
     const deadlineMs = started + timeoutMs;
@@ -2494,11 +2576,7 @@ export class RtcCommandRouter {
               st.leases !== 1 ||
               st.pendingExchanges !== 1 ||
               st.scheduler.snapshot().queued !== 0 ||
-              (st.refreshBusyCooldownAtMs ??
-                st.refreshRetryAtMs ??
-                (refreshInterval ? st.connectedAtMs! + refreshInterval : Number.POSITIVE_INFINITY)) -
-                Date.now() <=
-                8_000)
+              this.renewalDueMonotonicMs(st) - performance.now() <= 8_000)
           )
             return refused("run_gate");
           if (this.eventTableReplies.size + this.eventThumbReplies.size >= 16) return refused("reply_table_full");
@@ -2544,10 +2622,6 @@ export class RtcCommandRouter {
             if (table.outcome !== "success") return table;
             if (performance.now() >= tableDeadlineMs) return { ...table, outcome: "timeout" };
             if (!thumb.file) return { ...table, outcome: "invalid_reply" };
-            const renewal =
-              st.refreshBusyCooldownAtMs ??
-              st.refreshRetryAtMs ??
-              (refreshInterval ? st.connectedAtMs! + refreshInterval : Number.POSITIVE_INFINITY);
             // The only active scheduler job/lease is this invocation. Re-admit before the image send.
             if (
               signal.aborted ||
@@ -2561,7 +2635,7 @@ export class RtcCommandRouter {
               st.leases !== 1 ||
               st.pendingExchanges !== 1 ||
               st.scheduler.snapshot().queued !== 0 ||
-              renewal - Date.now() <= 8_000 ||
+              this.renewalDueMonotonicMs(st) - performance.now() <= 8_000 ||
               this.eventTableReplies.size + this.eventThumbReplies.size >= 16 ||
               this.eventThumbReplies.has(thumb.file)
             )
@@ -2763,6 +2837,9 @@ export class RtcCommandRouter {
     const timer = setTimeout(() => deadline.abort(new Error("RTC information read timed out")), timeoutMs);
     const epoch = this.epoch;
     const startedAtMs = Date.now();
+    const readId = ++this.nextInformationOperation;
+    const source = opts.source && informationReadSources.includes(opts.source) ? opts.source : "unknown";
+    let acquisitionId = readId;
     let phase: InformationOperationEvidence["phase"] = "acquisition";
     let failure: InformationOperationEvidence["failure"] = null;
     let completed = false;
@@ -2789,6 +2866,10 @@ export class RtcCommandRouter {
         target: stationSn,
         kind: "read",
         mergeKey: "information",
+        readId,
+        onReadQueued: (owner) => {
+          acquisitionId = owner ?? readId;
+        },
         priority: opts.priority,
         notBeforeMs: opts.notBeforeMonotonicMs,
         sendByMs: performance.now() + Math.max(0, timeoutMs - (Date.now() - startedAtMs)),
@@ -2799,7 +2880,18 @@ export class RtcCommandRouter {
             throw new Error("RTC information session closed");
           if (st.informationTainted) throw new Error("RTC information read unavailable until the session retires");
           phase = "exchange";
-          return this.readInformation(st, current.accountId, current.seg.next(), sharedSignal, "current", transmission);
+          return this.readInformation(
+            st,
+            current.accountId,
+            current.seg.next(),
+            sharedSignal,
+            "current",
+            transmission,
+            {
+              acquisitionId: readId,
+              source,
+            },
+          );
         },
       });
       const result = await untilAborted(run, signal);
@@ -2826,6 +2918,10 @@ export class RtcCommandRouter {
       if (epoch === this.epoch) {
         const finishedAtMs = Date.now();
         this.readEvidence.recordOperation({
+          acquisitionId,
+          source,
+          joined: acquisitionId !== readId,
+          sessionGeneration: (exchangeOwner ?? observedSession)?.generation,
           startedAtMs,
           finishedAtMs,
           elapsedMs: Math.max(0, finishedAtMs - startedAtMs),
@@ -2873,6 +2969,7 @@ export class RtcCommandRouter {
     signal: AbortSignal,
     purpose: "current" | "replacement" = "current",
     transmission?: { attempted: boolean },
+    provenance?: InformationReadProvenance,
   ): Promise<InformationRefreshResult> {
     if (!accountId.trim() || Buffer.byteLength(accountId) > 128)
       return Promise.reject(new Error("RTC information account unavailable"));
@@ -2882,6 +2979,7 @@ export class RtcCommandRouter {
       let settled = false;
       let attempted = false;
       const startedAtMs = Date.now();
+      const startedAtMonotonicMs = performance.now();
       let sentAtMs = startedAtMs;
       let sentAtMonotonicMs = performance.now();
       const attempt = ++this.nextReadAttempt;
@@ -2896,6 +2994,8 @@ export class RtcCommandRouter {
       let unmatchedAcknowledgments = 0;
       let invalidInformation = 0;
       let ackElapsedMs: number | null = null;
+      let ackAtMonotonicMs: number | undefined;
+      let wrappedSeen = false;
       let informationElapsedMs: number | null = null;
       let informationReceivedAtMs: number | null = null;
       let currentAtArrival: boolean | null = null;
@@ -2907,31 +3007,47 @@ export class RtcCommandRouter {
         if (settled) return;
         settled = true;
         const finishedAtMs = Date.now();
-        this.readEvidence.record({
-          purpose,
-          startedAtMs,
-          finishedAtMs,
-          elapsedMs: Math.max(0, finishedAtMs - startedAtMs),
-          sessionAgeMs,
-          sessionGeneration: st.generation,
-          informationReceivedAtMs,
-          currentAtArrival,
-          otherLeases,
-          outcome,
-          attempted,
-          acknowledged,
-          informationReceived: information !== undefined,
-          ackElapsedMs,
-          informationElapsedMs,
-          receivedFrames,
-          invalidPortalFrames,
-          otherCommandFrames,
-          matchedAcknowledgments,
-          informationFrames,
-          otherInformationFrames,
-          unmatchedAcknowledgments,
-          invalidInformation,
-        });
+        this.readEvidence.record(
+          {
+            purpose,
+            ...provenance,
+            startedAtMs,
+            finishedAtMs,
+            elapsedMs: Math.max(0, finishedAtMs - startedAtMs),
+            sessionAgeMs,
+            sessionGeneration: st.generation,
+            informationReceivedAtMs,
+            currentAtArrival,
+            otherLeases,
+            outcome,
+            attempted,
+            acknowledged,
+            informationReceived: information !== undefined,
+            ackElapsedMs,
+            informationElapsedMs,
+            receivedFrames,
+            invalidPortalFrames,
+            otherCommandFrames,
+            matchedAcknowledgments,
+            informationFrames,
+            otherInformationFrames,
+            unmatchedAcknowledgments,
+            invalidInformation,
+          },
+          {
+            sendToAckMs:
+              ackAtMonotonicMs === undefined ? null : Math.max(0, Math.round(ackAtMonotonicMs - sentAtMonotonicMs)),
+            ackToFinishMs:
+              ackAtMonotonicMs === undefined || outcome === "success"
+                ? null
+                : Math.max(0, Math.round(performance.now() - ackAtMonotonicMs)),
+            wrappedSeen,
+            pendingFragments:
+              outcome !== "success" && attempted
+                ? (st.session.getTransportDiagnostics?.()?.framing?.pendingFragments ?? 0)
+                : 0,
+          },
+        );
         if (error !== undefined && attempted) {
           st.informationTainted = true;
           if (this.playbackMarker && purpose === "current") {
@@ -2941,7 +3057,12 @@ export class RtcCommandRouter {
           }
         }
         if (error === undefined) {
-          st.lastInformationRead = { startedAtMs, finishedAtMs };
+          st.lastInformationRead = {
+            startedAtMs,
+            finishedAtMs,
+            startedAtMonotonicMs,
+            finishedAtMonotonicMs: performance.now(),
+          };
           if (this.playbackMarker && purpose === "current") this.playbackHealth.ordinaryReads++;
         }
         if (this.shadowReads.get(st)?.readGeneration === attempt) this.shadowReads.delete(st);
@@ -2961,6 +3082,7 @@ export class RtcCommandRouter {
             sessionGeneration: st.generation,
             currentAtArrival: currentAtArrival === true,
             attempt,
+            ...(provenance && { acquisitionId: provenance.acquisitionId }),
             receivedSequence,
             informationReceivedAtMs: informationReceivedAtMs ?? undefined,
           });
@@ -2974,11 +3096,13 @@ export class RtcCommandRouter {
           return;
         }
         if (frame.commandId !== 1103) {
-          otherCommandFrames++;
+          otherCommandFrames = Math.min(Number.MAX_SAFE_INTEGER, otherCommandFrames + 1);
+          if (attempted && !wrappedSeen) wrappedSeen = wrappedInformationPayload(frame) !== undefined;
           return;
         }
         if (linkType === 1 && frame.isResponse === 1 && frame.channel === 255 && frame.segment === segment) {
           matchedAcknowledgments++;
+          ackAtMonotonicMs ??= performance.now();
           if (frame.errCode !== 0) {
             finish(new Error("RTC information request rejected"), "rejected");
             return;
@@ -3059,7 +3183,7 @@ export class RtcCommandRouter {
       }
     }
     this.commandEvidence.close();
-    for (const [sn, st] of this.sessions) this.drop(sn, st);
+    for (const [sn, st] of this.sessions) this.drop(sn, st, "router_shutdown");
     this.readEvidence.clear();
     this.eventTableObservers.clear();
     this.eventTableReplies.clear();
@@ -3085,6 +3209,7 @@ export class RtcCommandRouter {
     diagnosticDeadlineAtMs: number,
     readback:
       | {
+          afterAck?: boolean;
           requested: (frame: PortalResponse) => boolean;
           read: (signal: AbortSignal) => Promise<boolean>;
           acknowledged: (error?: Error) => void;
@@ -3113,13 +3238,16 @@ export class RtcCommandRouter {
       let reading = false;
       let readsStarted = 0;
       let earlyRead = false;
+      let postAckReadPending = false;
       let finishAck: (() => void) | undefined;
       const controller = new AbortController();
       const readSignal = AbortSignal.any([signal, controller.signal]);
       const timeoutError = () => new Error("RTC command ACK timed out; outcome unknown");
       // A report-triggered read may precede the effect, so the missing ACK permits one more.
       const startReadback = () => {
-        if (!readback || reading || settled || readsStarted >= (fallbackTriggered && earlyRead ? 2 : 1)) return;
+        if (!readback || reading || settled) return;
+        if (!postAckReadPending && readsStarted >= (fallbackTriggered && earlyRead ? 2 : 1)) return;
+        postAckReadPending = false;
         if (!fallbackTriggered) earlyRead = true;
         readsStarted++;
         reading = true;
@@ -3131,7 +3259,8 @@ export class RtcCommandRouter {
             evidence.confirmedByReadback++;
             cleanup();
             resolve();
-          } else if (finishAck) finishAck();
+          } else if (postAckReadPending) startReadback();
+          else if (finishAck) finishAck();
           else if (fallbackTriggered) {
             startReadback();
             if (ackTimedOut && !reading) failAckTimeout();
@@ -3211,6 +3340,10 @@ export class RtcCommandRouter {
             resolve();
           }
         };
+        if (!error && readback?.afterAck) {
+          postAckReadPending = true;
+          startReadback();
+        }
         if (!reading) finishAck();
       };
       const onClose = () => {
@@ -3346,10 +3479,42 @@ export class RtcCommandRouter {
         }
         return this.stationSession(sn, adminUserId, identity, signal, st.relayFallback);
       }
-      if (st.leases === 0 && st.scheduler.snapshot().queued === 0) this.drop(sn, st);
+      if (st.leases === 0 && st.scheduler.snapshot().queued === 0)
+        this.drop(sn, st, signal?.aborted ? "local_abort" : "unknown");
       throw e;
     }
     return st;
+  }
+
+  /** Counts station sessions in this process. Closing covers synchronous disposal of local wrappers. */
+  private localSessionCounts(sn: string) {
+    let open = 0;
+    let connecting = 0;
+    let closing = 0;
+    let leases = 0;
+    for (const st of this.localSessions.get(sn) ?? []) {
+      if (st.localClosing || connectionCloseOrigin(st.session) !== null) closing++;
+      else if (st.session.isConnected) open++;
+      else connecting++;
+      leases += st.leases;
+    }
+    return { open, connecting, closing, leases };
+  }
+
+  private forgetLocalSession(sn: string, st: StationSession): void {
+    const sessions = this.localSessions.get(sn);
+    sessions?.delete(st);
+    if (sessions?.size === 0) this.localSessions.delete(sn);
+  }
+
+  /** Local tracking ends when synchronous session disposal completes. */
+  private closeLocalSession(sn: string, st: StationSession): void {
+    st.localClosing = true;
+    try {
+      st.session.close();
+    } finally {
+      this.forgetLocalSession(sn, st);
+    }
   }
 
   /** Create one session without making it the current command owner. */
@@ -3359,6 +3524,7 @@ export class RtcCommandRouter {
     identity: RtcIdentity,
     replacement = false,
     icePolicy = this.sessionIcePolicy(),
+    renewalAttempt?: RenewalConnectionAttempt,
   ): StationSession {
     const maxCallRetries = replacement ? 0 : this.deps.maxCallRetries;
     if (
@@ -3377,6 +3543,7 @@ export class RtcCommandRouter {
       country: this.deps.country ?? "US",
       channelId: 0,
       maxCallRetries,
+      offerWaitMs: this.deps.offerWaitMs,
       logger: this.deps.logger,
       peer: { logger: this.deps.logger, icePolicy },
     });
@@ -3393,7 +3560,13 @@ export class RtcCommandRouter {
       },
       session,
       generation: ++this.nextSessionGeneration,
-      connectionRecord: this.connectionEvidence.start(this.epoch, this.nextSessionGeneration, replacement, stages),
+      connectionRecord: this.connectionEvidence.start(
+        this.epoch,
+        this.nextSessionGeneration,
+        replacement,
+        stages,
+        renewalAttempt,
+      ),
       seg: new SegmentCounter(),
       ready: Promise.resolve(),
       scheduler: replacement ? new StationWorkScheduler() : this.workOwner(sn),
@@ -3403,6 +3576,9 @@ export class RtcCommandRouter {
       diagnosticRetirement: new Set(),
       detach: () => {},
     };
+    const local = this.localSessions.get(sn) ?? new Set<StationSession>();
+    local.add(created);
+    this.localSessions.set(sn, local);
     if (this.playbackUnresolved) this.guardUnresolvedPlayback(created);
     else if (this.playbackMarker) this.observePlaybackOwner(created);
     if (replacement) this.stationOrdinals.set(created.scheduler, ++this.nextStationOrdinal);
@@ -3430,18 +3606,37 @@ export class RtcCommandRouter {
       }
     };
     const onConnected = () => {
-      if (this.sessions.get(sn) === created) this.transportState(sn, "connected");
+      created.localOpenedAtMs ??= connectionDiagnosticTime();
+      if (this.sessions.get(sn) === created) {
+        created.wasCommandOwner = true;
+        this.transportState(sn, "connected");
+      }
     };
     const onError = (error: Error) => {
       created.lastSessionError = renewalFailure(error);
-      if (created.lastSessionError !== "signaling_486") created.nonBusySessionError = true;
+      if (created.lastSessionError === "signaling_486") created.busySessionError = true;
+      else created.nonBusySessionError = true;
       if (this.sessions.get(sn) === created) {
-        if (icePolicy === "relay" || created.connectionRecord.outcome !== "opening") this.drop(sn, created);
+        if (icePolicy === "relay" || created.connectionRecord.outcome !== "opening") {
+          const record = created.connectionRecord;
+          if (record.outcome === "opening")
+            record.connectFailureCategory = finiteConnectFailure(record.stages?.failureCategory ?? null) ?? "unknown";
+          this.drop(sn, created, "session_error");
+        }
         this.deps.onError?.(error);
       }
     };
-    const onClose = () => {
-      created.connectionRecord.closeOrigin = connectionCloseOrigin(session);
+    const onClose = (error?: Error) => {
+      if (error instanceof OfferWaitTimeout) {
+        const record = created.connectionRecord;
+        record.outcome = "offer_timeout";
+        record.connectFailureCategory = "offer_timeout";
+        record.connectLastStage = record.stages?.lastStage ?? "unknown";
+      }
+      this.forgetLocalSession(sn, created);
+      const origin = connectionCloseOrigin(session);
+      created.connectionRecord.closeOrigin = origin;
+      this.recordOwnerSessionEnd(created, origin === "local" ? "local_close" : (origin ?? "unknown"));
       this.connectionEvidence.retire(created.connectionRecord, "closed");
       for (const stop of [...created.diagnosticRetirement]) stop("session_closed");
       if (created.idle) clearTimeout(created.idle);
@@ -3468,7 +3663,7 @@ export class RtcCommandRouter {
     session.on("connected", onConnected);
     session.on("error", onError);
     session.on("close", onClose);
-    created.ready = this.bringUp(sn, session, connectTimeoutMs, created.connectionRecord, icePolicy).then(() => {
+    created.ready = this.bringUp(sn, created, connectTimeoutMs, icePolicy).then(() => {
       created.connectedAtMs = Date.now();
       created.connectedAtMonotonicMs = performance.now();
       if (this.sessions.get(sn) === created) {
@@ -3479,38 +3674,45 @@ export class RtcCommandRouter {
     return created;
   }
 
+  /** The initial replacement or next retry deadline, on the same clock as station work. */
+  private renewalDueMonotonicMs(st: StationSession | undefined): number {
+    const interval = this.deps.sessionRefreshMs ?? 0;
+    return (
+      st?.refreshRetry?.dueAtMonotonicMs ??
+      (interval && st?.connectedAtMonotonicMs !== undefined ? st.connectedAtMonotonicMs + interval : Infinity)
+    );
+  }
+
   /**
-   * Permit one replacement and one proof-gated retry per cycle. Only two busy-only failures
-   * reopen the cycle after a bounded cooldown and a fresh complete original-session read.
-   * Other exhaustion never closes a usable original; normal read failure and idle cleanup apply.
+   * The initial replacement uses the configured age. All proactive retries require a fresh
+   * complete read after the latest failure and fit within the owner's attempt and age limits.
    */
   private canRefresh(sn: string, st: StationSession): boolean {
-    const attempts = (st.refreshAttempts ?? 0) - (st.refreshCycleStart ?? 0);
+    const attempts = st.refreshAttempts ?? 0;
     if (st.informationTainted || !st.session.isConnected) return false;
     if (attempts === 0) return true;
-    const read = st.lastInformationRead;
-    if (attempts === 2 && st.refreshBusyCooldownAtMs !== undefined) {
-      if (!this.storageCandidateOwnerMatches(sn, st)) {
-        st.refreshBusyCooldownAtMs = undefined;
-        st.refreshBusyOnly = false;
-        return false;
-      }
-      return (
-        read !== undefined &&
-        st.refreshBusyFailedAtMs !== undefined &&
-        read.startedAtMs > st.refreshBusyFailedAtMs &&
-        Date.now() >= read.finishedAtMs &&
-        Date.now() - read.finishedAtMs <= 30_000
-      );
+    const now = performance.now();
+    const retry = st.refreshRetry;
+    if (
+      attempts >= RENEWAL_MAX_ATTEMPTS ||
+      retry === undefined ||
+      st.connectedAtMonotonicMs === undefined ||
+      Math.max(now, retry.dueAtMonotonicMs) >= st.connectedAtMonotonicMs + RENEWAL_RETRY_CUTOFF_MS
+    ) {
+      st.refreshPending = false;
+      return false;
     }
+    if (retry.busyCooldown && !this.storageCandidateOwnerMatches(sn, st)) {
+      st.refreshRetry = undefined;
+      return false;
+    }
+    const read = st.lastInformationRead;
     return (
-      attempts === 1 &&
-      st.refreshRetryAtMs !== undefined &&
-      (st.refreshRetryUserId === undefined || this.deps.identity()?.userId === st.refreshRetryUserId) &&
+      (retry.userId === undefined || this.deps.identity()?.userId === retry.userId) &&
       read !== undefined &&
-      read.startedAtMs > st.refreshRetryAtMs - 30_000 &&
-      Date.now() >= read.finishedAtMs &&
-      Date.now() - read.finishedAtMs <= 30_000
+      read.startedAtMonotonicMs > retry.failedAtMonotonicMs &&
+      now >= read.finishedAtMonotonicMs &&
+      now - read.finishedAtMonotonicMs <= 30_000
     );
   }
 
@@ -3522,15 +3724,16 @@ export class RtcCommandRouter {
       st.refreshTimer ||
       !this.canRefresh(sn, st) ||
       st.replacement ||
-      st.connectedAtMs === undefined ||
+      st.connectedAtMonotonicMs === undefined ||
       this.sessions.get(sn) !== st
     )
       return;
-    const dueAt = st.refreshBusyCooldownAtMs ?? st.refreshRetryAtMs ?? st.connectedAtMs + interval;
-    const delay = Math.max(0, dueAt - Date.now());
-    st.refreshDueMonotonicMs = performance.now() + delay;
+    const now = performance.now();
+    const delay = Math.max(0, Math.ceil(this.renewalDueMonotonicMs(st) - now));
+    st.refreshDueMonotonicMs = now + delay;
     st.refreshTimer = setTimeout(() => {
       st.refreshTimer = undefined;
+      st.refreshDueMonotonicMs = undefined;
       if (this.sessions.get(sn) !== st || !this.canRefresh(sn, st)) return;
       this.preemptRecordingReads(sn);
       if (st.leases > 0 || !st.scheduler.idle) {
@@ -3569,7 +3772,7 @@ export class RtcCommandRouter {
   /**
    * Verify a relay replacement within fifteen seconds, or an all attempt plus relay fallback within
    * thirty seconds, and adopt it only between operations.
-   * A verified candidate blocked by leases may use the single proof-gated retry after its cooldown.
+   * A verified candidate blocked by a lease may be retried after its cooldown and a fresh original read.
    */
   private async replaceSession(sn: string, original: StationSession, playback = false): Promise<void> {
     this.preemptRecordingReads(sn);
@@ -3577,18 +3780,25 @@ export class RtcCommandRouter {
       return;
     const cycleAttempts = (original.refreshAttempts ?? 0) - (original.refreshCycleStart ?? 0);
     const retryProof = cycleAttempts > 0 ? original.lastInformationRead : undefined;
-    if (cycleAttempts === 2) {
+    if (original.refreshRetry?.busyCooldown) {
       original.refreshCycleStart = original.refreshAttempts;
-      original.refreshBusyOnly = true;
-      original.refreshBusyCooldownAtMs = undefined;
-      original.refreshBusyFailedAtMs = undefined;
     }
     original.refreshAttempts = (original.refreshAttempts ?? 0) + 1;
     const attemptOrdinal = original.refreshAttempts;
-    original.refreshRetryAtMs = undefined;
-    original.refreshRetryUserId = undefined;
+    const connectionAttempt: RenewalConnectionAttempt = {
+      originalSessionGeneration: original.generation,
+      attemptOrdinal,
+      failureSequence: null,
+    };
+    original.refreshRetry = undefined;
     const epoch = this.epoch;
     const started = Date.now();
+    const startedAtMonotonicMs = performance.now();
+    const originalSessionAgeMs = Math.max(
+      0,
+      Math.floor(startedAtMonotonicMs - (original.connectedAtMonotonicMs ?? startedAtMonotonicMs)),
+    );
+    const localAtStart = this.localSessionCounts(sn);
     const settled = Promise.withResolvers<void>();
     const replacement: NonNullable<StationSession["replacement"]> = {
       controller: new AbortController(),
@@ -3606,12 +3816,15 @@ export class RtcCommandRouter {
     );
     this.refreshStats.attempts++;
     this.refreshStats.lastStartedAtMs = started;
-    this.refreshStats.lastSessionAgeMs = Math.max(0, started - (original.connectedAtMs ?? started));
+    this.refreshStats.lastSessionAgeMs = originalSessionAgeMs;
     let adopted = false;
     let adoptedAtMs: number | null = null;
     let phase: RenewalPhase = "connect";
     let failure: RenewalFailure | null = null;
+    let connectRecord: ConnectionRecord | undefined;
+    let offerTimeout: OfferWaitEvidence | undefined;
     let informationVerified = false;
+    let candidateDisconnectedAtAdoption = false;
     let replacementUserId: string | undefined;
     let outcome: RtcSessionRefreshDiagnostics["lastOutcome"] = "failed";
     try {
@@ -3622,15 +3835,24 @@ export class RtcCommandRouter {
       const accountId = (typeof member?.admin_user_id === "string" && member.admin_user_id) || identity.userId;
       let candidate: StationSession;
       try {
-        candidate = this.createStationSession(sn, accountId, identity, true, icePolicy);
+        candidate = this.createStationSession(sn, accountId, identity, true, icePolicy, connectionAttempt);
         replacement.candidate = candidate;
+        connectRecord = candidate.connectionRecord;
         await untilAborted(candidate.ready, signal);
       } catch (error) {
         signal.throwIfAborted();
-        if (icePolicy === "relay" || epoch !== this.epoch || this.sessions.get(sn) !== original) throw error;
+        if (
+          icePolicy === "relay" ||
+          epoch !== this.epoch ||
+          this.sessions.get(sn) !== original ||
+          (!playback && (renewalFailure(error) === "signaling_486" || replacement.candidate?.busySessionError))
+        )
+          throw error;
         if (replacement.candidate) this.drop(sn, replacement.candidate);
-        candidate = this.createStationSession(sn, accountId, identity, true, "relay");
+        connectRecord = undefined;
+        candidate = this.createStationSession(sn, accountId, identity, true, "relay", connectionAttempt);
         replacement.candidate = candidate;
+        connectRecord = candidate.connectionRecord;
         await untilAborted(candidate.ready, signal);
       }
       signal.throwIfAborted();
@@ -3641,17 +3863,19 @@ export class RtcCommandRouter {
       await this.waitForIdle(original, signal);
       signal.throwIfAborted();
       phase = "adoption";
-      if (
-        epoch !== this.epoch ||
-        this.sessions.get(sn) !== original ||
-        original.leases !== 0 ||
-        !original.scheduler.idle ||
-        !candidate.session.isConnected ||
-        this.deps.identity()?.userId !== identity.userId
-      )
+      const ownerReady =
+        epoch === this.epoch &&
+        this.sessions.get(sn) === original &&
+        original.leases === 0 &&
+        original.scheduler.idle &&
+        this.deps.identity()?.userId === identity.userId;
+      if (!ownerReady || !candidate.session.isConnected) {
+        candidateDisconnectedAtAdoption = ownerReady;
         throw new Error("RTC session replacement superseded");
+      }
       original.replacement = undefined;
       this.sessions.set(sn, candidate);
+      candidate.wasCommandOwner = true;
       this.transportState(sn, "connected");
       candidate.connectionRecord.role = "current";
       this.deps.onSessionReplaced?.(sn);
@@ -3665,10 +3889,12 @@ export class RtcCommandRouter {
       this.touch(sn, candidate);
       if (original.session.isConnected && !original.informationTainted && original.lastSessionError === undefined)
         original.renewalSuccessorGeneration = candidate.generation;
-      this.drop(sn, original);
+      this.drop(sn, original, "replaced_by_renewal");
     } catch (error) {
       failure = renewalFailure(error);
+      if (error instanceof OfferWaitTimeout) offerTimeout = error.evidence;
       if (epoch !== this.epoch || this.sessions.get(sn) !== original) outcome = "cancelled";
+      else original.failedRenewals = Math.min(Number.MAX_SAFE_INTEGER, (original.failedRenewals ?? 0) + 1);
     } finally {
       const candidateConnected = replacement.candidate?.session.isConnected === true;
       const candidateCloseOrigin = replacement.candidate?.session.closeOrigin ?? null;
@@ -3676,10 +3902,14 @@ export class RtcCommandRouter {
       if (original.replacement === replacement) original.replacement = undefined;
       if (!adopted && replacement.candidate) this.drop(sn, replacement.candidate);
       if (epoch === this.epoch) {
+        const finishedAtMonotonicMs = performance.now();
         if (adopted) this.refreshStats.successes++;
         else this.refreshStats.failures++;
         this.refreshStats.lastFinishedAtMs = Date.now();
         this.refreshStats.lastOutcome = outcome;
+        const localAtFinish = this.localSessionCounts(sn);
+        const candidateRecord = replacement.candidate?.connectionRecord;
+        const candidateFailure = candidateRecord?.failureReference;
         const evidence: RenewalEvidence = {
           attemptOrdinal,
           retryProofStartedAtMs: retryProof?.startedAtMs ?? null,
@@ -3687,12 +3917,32 @@ export class RtcCommandRouter {
           startedAtMs: started,
           finishedAtMs: this.refreshStats.lastFinishedAtMs,
           elapsedMs: Math.max(0, this.refreshStats.lastFinishedAtMs - started),
-          originalSessionAgeMs: Math.max(0, started - (original.connectedAtMs ?? started)),
+          originalSessionAgeMs,
           originalSessionGeneration: original.generation,
           candidateSessionGeneration: replacement.candidate?.generation ?? null,
+          candidateConnectionEpoch: candidateRecord?.epoch ?? null,
+          candidateConnectionFailureSequence: candidateFailure?.sequence ?? null,
           candidateInformationReceivedAtMs: replacement.candidate?.lastInformationReceivedAtMs ?? null,
           adoptedAtMs,
           originalLeasesAtFinish: original.leases,
+          localSessionsOpenAtStart: localAtStart.open,
+          localSessionsConnectingAtStart: localAtStart.connecting,
+          localSessionsClosingAtStart: localAtStart.closing,
+          localActiveLeasesAtStart: localAtStart.leases,
+          localSessionsOpenAtFinish: localAtFinish.open,
+          localSessionsConnectingAtFinish: localAtFinish.connecting,
+          localSessionsClosingAtFinish: localAtFinish.closing,
+          localActiveLeasesAtFinish: localAtFinish.leases,
+          connectFailureCategory:
+            phase === "connect" && failure !== null && failure !== "connect_timeout"
+              ? (connectRecord?.connectFailureCategory ?? "unknown")
+              : null,
+          connectLastStage:
+            phase === "connect" && (failure === "connect_timeout" || failure === "offer_timeout")
+              ? (connectRecord?.connectLastStage ?? "unknown")
+              : null,
+          signalingBoundary: connectRecord?.stages?.signalingSnapshot() ?? null,
+          ...(offerTimeout ? { offerTimeout } : {}),
           candidateConnected,
           candidateCloseOrigin,
           sessionError: replacement.candidate?.lastSessionError ?? null,
@@ -3701,71 +3951,96 @@ export class RtcCommandRouter {
           outcome,
           failure,
         };
+        if (candidateFailure) this.renewalConnectionFailures.set(evidence, candidateFailure);
         this.refreshStats.lastAttempt = evidence;
-        this.refreshStats.recent.push({ ...evidence });
+        this.refreshStats.recent.push(evidence);
         if (this.refreshStats.recent.length > 32) {
           this.refreshStats.recent.shift();
           this.refreshStats.evicted += 1;
         }
-        if (!adopted) this.refreshStats.lastFailure = { ...evidence };
+        if (!adopted) this.refreshStats.lastFailure = evidence;
         const retention = this.refreshStats.failureRetention;
         if (retention && outcome === "failed") {
-          retention.failedCompletions++;
-          retention.recentFailures.push(retainedRenewalFailure(evidence, retention.failedCompletions));
+          retention.failedCompletions = Math.min(Number.MAX_SAFE_INTEGER, retention.failedCompletions + 1);
+          const entry = retainedRenewalFailure(evidence, retention.failedCompletions);
+          if (candidateFailure) this.renewalConnectionFailures.set(entry, candidateFailure);
+          retention.recentFailures.push(entry);
+          connectionAttempt.failureSequence = entry.sequence;
           if (retention.recentFailures.length > 32) {
             retention.recentFailures.shift();
-            retention.evictedFailures++;
+            retention.evictedFailures = Math.min(Number.MAX_SAFE_INTEGER, retention.evictedFailures + 1);
           }
         } else if (retention && outcome === "cancelled") {
-          retention.cancelledCompletions++;
+          retention.cancelledCompletions = Math.min(Number.MAX_SAFE_INTEGER, retention.cancelledCompletions + 1);
         }
-        if (
-          outcome === "failed" &&
-          original.refreshAttempts! - (original.refreshCycleStart ?? 0) === 1 &&
-          evidence.sessionError !== "other" &&
-          this.sessions.get(sn) === original &&
-          ((phase === "connect" &&
-            (failure === "connect_timeout" ||
-              failure === "session_closed" ||
-              failure === "signaling_486" ||
-              failure === "signaling_408")) ||
-            (phase === "idle" &&
-              failure === "replacement_timeout" &&
-              informationVerified &&
-              candidateConnected &&
-              candidateCloseOrigin === null &&
-              evidence.sessionError === null &&
-              replacementUserId !== undefined &&
-              this.deps.identity()?.userId === replacementUserId &&
-              original.leases > 0 &&
-              original.session.isConnected &&
-              !original.informationTainted))
-        ) {
-          original.refreshRetryAtMs = evidence.finishedAtMs + 30_000;
-          original.refreshRetryUserId = phase === "idle" ? replacementUserId : undefined;
-        }
-        const busyFailure =
-          outcome === "failed" &&
+        const candidate = replacement.candidate;
+        const preOpenOpaqueFailure =
           phase === "connect" &&
-          replacement.candidate?.nonBusySessionError !== true &&
-          (failure === "signaling_486" ||
-            ((failure === "connect_timeout" || failure === "session_closed") &&
-              evidence.sessionError === "signaling_486"));
-        original.refreshBusyOnly = (original.refreshBusyOnly ?? true) && busyFailure;
+          failure === "other" &&
+          !candidateConnected &&
+          candidate !== undefined &&
+          candidate.connectionRecord.outcome !== "connected" &&
+          (evidence.sessionError === null || evidence.sessionError === "other");
+        const attemptsInCycle = attemptOrdinal - (original.refreshCycleStart ?? 0);
+        const knownConnectFailure =
+          phase === "connect" &&
+          (failure === "connect_timeout" ||
+            failure === "offer_timeout" ||
+            failure === "session_closed" ||
+            failure === "signaling_408");
+        const signalingBusy = failure === "signaling_486" || candidate?.busySessionError === true;
+        const initialSignalingBusy =
+          phase === "connect" && signalingBusy && attemptsInCycle === 1 && !candidate?.nonBusySessionError;
+        const informationFailed = phase === "information";
+        const informationRejected = informationFailed && failure === "request_rejected";
+        const verifiedLeaseTimeout =
+          phase === "idle" && failure === "replacement_timeout" && informationVerified && original.leases > 0;
+        const leaseBlocked =
+          verifiedLeaseTimeout && candidateConnected && candidateCloseOrigin === null && evidence.sessionError === null;
+        const lostVerifiedCandidate =
+          !playback && ((verifiedLeaseTimeout && !candidateConnected) || candidateDisconnectedAtAdoption);
+        const retryVerifiedCandidate =
+          (leaseBlocked || lostVerifiedCandidate) &&
+          replacementUserId !== undefined &&
+          this.deps.identity()?.userId === replacementUserId;
+        const retryableFailure = preOpenOpaqueFailure || knownConnectFailure || retryVerifiedCandidate;
         if (
-          original.refreshAttempts! - (original.refreshCycleStart ?? 0) === 2 &&
-          original.refreshBusyOnly &&
+          outcome === "failed" &&
+          failure !== "cancelled" &&
           this.sessions.get(sn) === original &&
-          this.storageCandidateOwnerMatches(sn, original) &&
           original.session.isConnected &&
           !original.informationTainted
         ) {
-          original.refreshBusyCooldownMs = Math.min(
-            (original.refreshBusyCooldownMs ?? RTC_BUSY_RENEWAL_COOLDOWN_MS / 2) * 2,
-            RTC_BUSY_RENEWAL_MAX_COOLDOWN_MS,
-          );
-          original.refreshBusyFailedAtMs = evidence.finishedAtMs;
-          original.refreshBusyCooldownAtMs = evidence.finishedAtMs + original.refreshBusyCooldownMs;
+          if (!playback && ((signalingBusy && !initialSignalingBusy) || informationRejected)) {
+            if (this.storageCandidateOwnerMatches(sn, original)) {
+              original.refreshBusyCooldownMs = Math.min(
+                (original.refreshBusyCooldownMs ?? RTC_BUSY_RENEWAL_COOLDOWN_MS / 2) * 2,
+                RTC_BUSY_RENEWAL_MAX_COOLDOWN_MS,
+              );
+              original.refreshRetry = {
+                dueAtMonotonicMs: finishedAtMonotonicMs + original.refreshBusyCooldownMs,
+                failedAtMonotonicMs: finishedAtMonotonicMs,
+                busyCooldown: true,
+              };
+            }
+          } else if (
+            initialSignalingBusy ||
+            (!signalingBusy &&
+              (playback ? attemptsInCycle === 1 && retryableFailure : retryableFailure || informationFailed))
+          ) {
+            original.refreshRetry = {
+              dueAtMonotonicMs:
+                retryVerifiedCandidate || initialSignalingBusy
+                  ? finishedAtMonotonicMs + RENEWAL_RETRY_MS
+                  : Math.max(
+                      startedAtMonotonicMs + RENEWAL_RETRY_MS,
+                      finishedAtMonotonicMs + RENEWAL_TRANSPORT_RETRY_QUIET_MS,
+                    ),
+              failedAtMonotonicMs: finishedAtMonotonicMs,
+              busyCooldown: false,
+              userId: retryVerifiedCandidate ? replacementUserId : undefined,
+            };
+          }
         }
       }
       settled.resolve();
@@ -3776,6 +4051,7 @@ export class RtcCommandRouter {
   private cancelRefresh(sn: string, st: StationSession): void {
     if (st.refreshTimer) clearTimeout(st.refreshTimer);
     st.refreshTimer = undefined;
+    st.refreshDueMonotonicMs = undefined;
     const pending = st.replacement;
     if (pending) {
       st.replacement = undefined;
@@ -3789,18 +4065,17 @@ export class RtcCommandRouter {
    * session closed and every listener gone — when `connect()` throws, the session closes first, or the
    * deadline passes. A single promise, so an early failure cannot leave a second one rejecting unheard.
    */
-  private bringUp(
-    sn: string,
-    session: RtcSession,
-    connectTimeoutMs: number,
-    record: ConnectionRecord,
-    icePolicy: "relay" | "all",
-  ): Promise<void> {
+  private bringUp(sn: string, st: StationSession, connectTimeoutMs: number, icePolicy: "relay" | "all"): Promise<void> {
+    const { session, connectionRecord: record } = st;
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       const finish = (err?: Error, outcome: ConnectionRecord["outcome"] = err ? "connect_failed" : "connected") => {
         if (settled) return;
         record.outcome = outcome;
+        if (outcome === "connect_timeout") record.connectLastStage = record.stages?.lastStage ?? "unknown";
+        else if (err) {
+          record.connectFailureCategory ??= finiteConnectFailure(record.stages?.failureCategory ?? null) ?? "unknown";
+        }
         settled = true;
         clearTimeout(timer);
         session.off("connected", onConnected);
@@ -3808,7 +4083,7 @@ export class RtcCommandRouter {
         session.off("error", onError);
         if (err) {
           try {
-            session.close();
+            this.closeLocalSession(sn, st);
           } catch {
             /* already gone */
           }
@@ -3823,9 +4098,10 @@ export class RtcCommandRouter {
       const onClose = (error?: Error) =>
         finish(
           error ?? new Error("rtc: control session closed before the command channel opened"),
-          "closed_before_open",
+          error instanceof OfferWaitTimeout ? "offer_timeout" : "closed_before_open",
         );
       const timer = setTimeout(() => {
+        record.stages?.signaling?.markConnectionDeadline();
         record.stages?.establishment?.deadline("connection");
         finish(connectionDeadline(sn, connectTimeoutMs), "connect_timeout");
       }, connectTimeoutMs);
@@ -3845,12 +4121,12 @@ export class RtcCommandRouter {
     if (this.sessions.get(sn) !== st) return;
     if (st.leases > 0) return; // a live view holds the session open
     if (st.informationTainted) {
-      this.drop(sn, st);
+      this.drop(sn, st, "information_failure");
       return;
     }
     this.armRefresh(sn, st);
     const idleMs = this.deps.idleCloseMs ?? 60_000;
-    st.idle = setTimeout(() => this.drop(sn, st), idleMs);
+    st.idle = setTimeout(() => this.drop(sn, st, "idle_timeout"), idleMs);
     st.idle.unref?.();
   }
 
@@ -4269,7 +4545,7 @@ export class RtcCommandRouter {
       }
       if (awaitingEcho) {
         this.keepaliveStats.missedEchoDrops++;
-        this.drop(sn, st);
+        this.drop(sn, st, "keepalive_failure");
         return;
       }
       awaitingEcho = true;
@@ -4280,7 +4556,7 @@ export class RtcCommandRouter {
         }
       } catch {}
       this.keepaliveStats.sendFailureDrops++;
-      this.drop(sn, st);
+      this.drop(sn, st, "keepalive_failure");
     };
     const timer = setInterval(tick, interval);
     const earlyTimer = interval > 2000 ? setTimeout(tick, 1000) : undefined;
@@ -4298,30 +4574,42 @@ export class RtcCommandRouter {
     st.keepalive = undefined;
   }
 
-  private drop(sn: string, st: StationSession): void {
+  private drop(sn: string, st: StationSession, cause: RtcOwnerSessionEndCause = "unknown"): void {
+    const end = this.recordOwnerSessionEnd(st, cause);
     if (this.playbackMarker && this.playbackFailedOwner === st && this.sessions.get(sn) === st)
       this.playbackHealth.failureDrops++;
     this.connectionEvidence.retire(
       st.connectionRecord,
       st.connectionRecord.epoch !== this.epoch ? "router_reset" : "retired",
+      false,
     );
-    for (const stop of [...st.diagnosticRetirement]) stop("retired");
-    this.cancelRefresh(sn, st);
-    if (st.idle) clearTimeout(st.idle);
-    if (this.sessions.get(sn) === st || this.sessions.get(sn)?.scheduler !== st.scheduler) st.scheduler.close();
-    if (this.workOwners.get(sn) === st.scheduler && this.sessions.get(sn) === st) this.workOwners.delete(sn);
-    if (this.sessions.get(sn) === st) {
-      this.sessions.delete(sn);
-      this.transportState(sn, "disconnected");
-      this.deps.onSessionClosed?.(sn);
-    }
-    st.detach();
     try {
-      st.session.close();
-    } catch {
-      /* already gone */
+      for (const stop of [...st.diagnosticRetirement]) stop("retired");
+      this.cancelRefresh(sn, st);
+      if (st.idle) clearTimeout(st.idle);
+      if (this.sessions.get(sn) === st || this.sessions.get(sn)?.scheduler !== st.scheduler) st.scheduler.close();
+      if (this.workOwners.get(sn) === st.scheduler && this.sessions.get(sn) === st) this.workOwners.delete(sn);
+      if (this.sessions.get(sn) === st) {
+        this.sessions.delete(sn);
+        this.transportState(sn, "disconnected");
+        this.deps.onSessionClosed?.(sn);
+      }
+      st.detach();
+      try {
+        this.closeLocalSession(sn, st);
+      } catch {
+        /* already gone */
+      }
     } finally {
-      st.connectionRecord.closeOrigin = connectionCloseOrigin(st.session);
+      const origin = connectionCloseOrigin(st.session);
+      st.connectionRecord.closeOrigin = origin;
+      this.connectionEvidence.captureFailure(st.connectionRecord);
+      if (end && cause === "session_error") {
+        const remoteHangup = st.connectionRecord.stages?.remoteHangup;
+        if (origin && origin !== "local") end.cause = origin;
+        else if (remoteHangup?.scope === "session" || remoteHangup?.scope === "global") end.cause = "remote_hangup";
+        if (end.cause === "remote_hangup" && remoteHangup) end.remoteHangup = { ...remoteHangup };
+      }
     }
   }
 }

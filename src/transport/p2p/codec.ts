@@ -350,12 +350,12 @@ export function buildStringCommandPayload(value: string, channel = 0, key?: Buff
 }
 
 /**
- * Build an **int+string** command body: `valueSub(u32 LE) ‖ value(u32 LE) ‖ strValue(len-prefixed)`,
+ * Build an **int+string** command body: `valueSub(u32 LE) ‖ value(u32 LE) ‖ strValue(zero-padded)`,
  * AES-128-ECB encrypted (level-1) like {@link buildStringCommandPayload}. This is the wire shape the
  * eufy app uses for the floodlight/spotlight manual switch (`CMD_SET_FLOODLIGHT_MANUAL_SWITCH` 1400)
  * on IndoorOutdoor / SoloCam-spotlight / Cam2C/3 families — where `value` = 0/1, `valueSub` = the
- * device channel, and `strValue` = the admin `account_id`. The `strValue` uses the 128-byte-chunk
- * length prefix ({@link stringWithLength}).
+ * device channel, and `strValue` = the admin `account_id`. The `strValue` uses 128-byte-chunk
+ * padding ({@link stringWithLength}), without a length prefix.
  */
 export function buildIntStringCommandPayload(
   value: number,
@@ -366,12 +366,7 @@ export function buildIntStringCommandPayload(
   encType = 1,
 ): Buffer {
   const encrypted = !!key && key.length === 16;
-  const someInt = Buffer.allocUnsafe(4);
-  someInt.writeUInt32LE(valueSub >>> 0, 0);
-  const valueBuf = Buffer.allocUnsafe(4);
-  valueBuf.writeUInt32LE(value >>> 0, 0);
-  const strBuf = strValue.length === 0 ? Buffer.alloc(0) : stringWithLength(strValue);
-  const body = Buffer.concat([someInt, valueBuf, strBuf]);
+  const body = buildIntStringCommandBody(value, valueSub, strValue);
   const data = encrypted ? encryptP2PData(paddingP2PData(body), key!) : body;
   const header = Buffer.allocUnsafe(2);
   header.writeUInt16LE(data.length, 0);
@@ -383,6 +378,16 @@ export function buildIntStringCommandPayload(
     Buffer.from([0x00, 0x00]),
     data,
   ]);
+}
+
+/** Int-plus-string plaintext: two uint32 LE words followed by UTF-8 padded to 128-byte chunks. */
+export function buildIntStringCommandBody(value: number, valueSub: number, strValue: string): Buffer {
+  const someInt = Buffer.allocUnsafe(4);
+  someInt.writeUInt32LE(valueSub >>> 0, 0);
+  const valueBuf = Buffer.allocUnsafe(4);
+  valueBuf.writeUInt32LE(value >>> 0, 0);
+  const strBuf = strValue.length === 0 ? Buffer.alloc(0) : stringWithLength(strValue);
+  return Buffer.concat([someInt, valueBuf, strBuf]);
 }
 
 /**

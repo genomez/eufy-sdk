@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EufyDevice } from "../../../core/types.js";
 import { RtcCommandRouter, type RtcCommandRouterDeps } from "../command-router.js";
@@ -87,6 +88,7 @@ describe("opt-in current command-session keepalive", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
   });
 
   afterEach(() => {

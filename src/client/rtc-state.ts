@@ -1,11 +1,13 @@
 import { isUtf8 } from "node:buffer";
 import { commandObservation, type Command } from "../core/contracts.js";
 import { decodeState } from "../model/capabilities/index.js";
+import { isT8416OnT9000 } from "../model/device-family.js";
 import { stationOf } from "../transport/p2p/station-channels.js";
 import { RtcCommandRouter } from "../transport/rtc/command-router.js";
-import { informationPayload } from "../transport/rtc/camera-info.js";
+import { informationPayload, wrappedInformationPayload } from "../transport/rtc/camera-info.js";
 import { PortalLinkType, type PortalResponse } from "../transport/rtc/portal-packet.js";
 import type { DeviceRegistry } from "./device-registry.js";
+import { STATION_PRIVACY_PARAM, type StationPrivacyReport } from "./state-evidence.js";
 
 /** Decode a qualified information entry value without changing parameter semantics. */
 function parameterValue(value: unknown, base64: boolean): string | undefined {
@@ -34,24 +36,26 @@ function parameterValue(value: unknown, base64: boolean): string | undefined {
 function statePayload(frame: PortalResponse): Record<string, unknown> | undefined {
   if (frame.isResponse !== 0) return undefined;
   if (frame.commandId === 1103) return informationPayload(frame.data);
-  if (frame.commandId !== 1351 || frame.linkType !== PortalLinkType.NOTIFY || frame.cmd !== 1103) return undefined;
-  if (!frame.data || typeof frame.data !== "object" || Array.isArray(frame.data)) return undefined;
-  const envelope = frame.data as Record<string, unknown>;
+  return wrappedInformationPayload(frame);
+}
+
+/** T9000 sends privacy changes as flat station notifications as well as camera information replies. */
+function flatPrivacyPayload(frame: PortalResponse): Record<string, unknown> | undefined {
   if (
-    !Object.hasOwn(envelope, "cmd") ||
-    typeof envelope.cmd !== "number" ||
-    !Number.isSafeInteger(envelope.cmd) ||
-    envelope.cmd !== frame.cmd ||
-    !Object.hasOwn(envelope, "payload") ||
-    Object.hasOwn(envelope, "params") ||
-    Object.hasOwn(envelope, "db_bypass_str")
+    frame.commandId !== 1351 ||
+    frame.cmd !== 1103 ||
+    frame.linkType !== PortalLinkType.NOTIFY ||
+    frame.channel !== 255 ||
+    frame.isResponse !== 0 ||
+    !frame.data ||
+    typeof frame.data !== "object" ||
+    !Object.hasOwn(frame.data, "cmd") ||
+    (frame.data as { cmd: unknown }).cmd !== 1103 ||
+    Object.hasOwn(frame.data, "payload")
   )
     return undefined;
-  const selected = envelope.payload;
-  if (!selected || typeof selected !== "object" || Array.isArray(selected)) return undefined;
-  if (["params", "db_bypass_str"].some((key) => key in selected && !Object.hasOwn(selected, key))) return undefined;
-  const payload = informationPayload(selected);
-  return payload === selected ? payload : undefined;
+  const payload = informationPayload(frame.data);
+  return payload === frame.data ? payload : undefined;
 }
 
 /**
@@ -63,19 +67,24 @@ export function rtcStateParameters(
   stationSn: string,
   frame: PortalResponse,
   registry: Pick<DeviceRegistry, "list" | "serialForFrame" | "capabilitiesForDevice">,
+  observe?: (owner: string, id: number, raw: string, normalized: string, privacy?: StationPrivacyReport) => void,
 ): Map<string, Record<number, string>> {
   const updates = new Map<string, Record<number, string>>();
   const devices = registry.list();
   const station = devices.find((device) => device.sn === stationSn);
   if (!station || !RtcCommandRouter.claimsDevice(station)) return updates;
   const owners = new Set(devices.filter((device) => stationOf(device) === stationSn).map((device) => device.sn));
-  const payload = statePayload(frame);
+  const qualified = statePayload(frame);
+  const payload = qualified ?? flatPrivacyPayload(frame);
   if (!payload) return updates;
+  const periodic = frame.commandId === 1103 && frame.channel === 255;
   for (const key of ["params", "db_bypass_str"] as const) {
     if (!Array.isArray(payload[key])) continue;
     for (const entry of payload[key]) {
       const param = entry as Record<string, unknown>;
-      if (!Number.isSafeInteger(param.param_type) || (param.param_type as number) < 0) continue;
+      const id = param.param_type as number;
+      if (!Number.isSafeInteger(id) || id < 0) continue;
+      if (!qualified && (key !== "db_bypass_str" || id !== STATION_PRIVACY_PARAM)) continue;
       const serials = [param.device_sn, param.dev_sn].filter((value) => value !== undefined);
       if (serials.some((value) => typeof value !== "string" || !owners.has(value)) || new Set(serials).size > 1)
         continue;
@@ -93,10 +102,37 @@ export function rtcStateParameters(
       if (channel !== undefined && (!channelOwner || (serial !== undefined && serial !== channelOwner))) continue;
       const owner = serial ?? channelOwner;
       if (!owner || !owners.has(owner)) continue;
-      const value = parameterValue(param.param_value, key === "db_bypass_str");
+      const stationPrivacy =
+        (key === "db_bypass_str" || periodic) &&
+        id === STATION_PRIVACY_PARAM &&
+        owner !== stationSn &&
+        isT8416OnT9000(devices.find((device) => device.sn === owner)?.model, station.model);
+      const numericPrivacy = stationPrivacy && (param.param_value === 0 || param.param_value === 1);
+      const value = parameterValue(param.param_value, key === "db_bypass_str" && !numericPrivacy);
       if (value === undefined) continue;
+      let privacy: StationPrivacyReport | undefined;
+      if (stationPrivacy && channel !== undefined && channel < 255 && (value === "0" || value === "1")) {
+        const seconds = param.update_time as number;
+        if (
+          key === "db_bypass_str" &&
+          Number.isSafeInteger(seconds) &&
+          seconds > 0 &&
+          Number.isSafeInteger(seconds * 1000)
+        )
+          privacy = { channel, changeTimeMs: seconds * 1000, periodic };
+        else if (periodic && (key === "params" || seconds === undefined)) privacy = { channel, periodic };
+      }
+      if (!qualified && !privacy) continue;
+      observe?.(
+        owner,
+        id,
+        typeof param.param_value === "string" ? param.param_value : JSON.stringify(param.param_value),
+        value,
+        privacy,
+      );
+      if (key === "db_bypass_str" && stationPrivacy && !privacy) continue;
       const params = updates.get(owner) ?? {};
-      params[param.param_type as number] = value;
+      params[id] = value;
       updates.set(owner, params);
     }
   }

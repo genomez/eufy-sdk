@@ -2,7 +2,12 @@ import { ParameterWrites, dispatchParameterCommand } from "../model/parameter-wr
 import { compositeConfigs } from "../model/capabilities/config-value.js";
 import { GuardConfirmationOwner, type GuardOperation } from "./guard-confirmation.js";
 import { guardModeRequest } from "../model/capabilities/arming.js";
-import { StateEvidenceOwner, type EvidenceIngress } from "./state-evidence.js";
+import {
+  StateEvidenceOwner,
+  STATION_PRIVACY_PARAM,
+  type EvidenceIngress,
+  type StationPrivacyReport,
+} from "./state-evidence.js";
 import type { StateEvidence } from "../core/state-evidence.js";
 /** Modified for genomez S1 experimental source preview, 2026-10-17. */
 /**
@@ -42,6 +47,7 @@ import {
 } from "../transport/rtc/retired-information-read.js";
 import { RTC_CONTROL_COMMAND_KINDS, rtcCommandRoutable } from "../transport/rtc/control-command.js";
 import { RtcCommandRouter } from "../transport/rtc/command-router.js";
+import type { InformationReadSource } from "../transport/rtc/read-diagnostics.js";
 import type { RecentPersonCropOptions, RecentPersonCropResult } from "../transport/rtc/recent-person-crops.js";
 import type { StationPersonRosterOptions, StationPersonRosterResult } from "../transport/rtc/station-person-roster.js";
 import {
@@ -157,7 +163,7 @@ import {
   type DeviceInspection,
   type RawParams,
 } from "../model/index.js";
-import { isHomeBase, isStation9000 } from "../model/device-family.js";
+import { isHomeBase, isStation9000, isT8214OnT9000, isT8416OnT9000 } from "../model/device-family.js";
 import { paramDef, namespaceForCodec } from "../model/param-namespace.js";
 import { DeviceRegistry, type DeviceRecord, type ParamChange } from "./device-registry.js";
 import type {
@@ -211,6 +217,10 @@ const RTC_REFUSED_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set(
     ] as const
   ).filter((kind) => !RTC_CONTROL_COMMAND_KINDS.has(kind)),
 );
+
+const PRIVACY_CONFIRMATION_MS = 5_000;
+// The 30 s lag allowance complements the 30 s future-time guard in state-evidence.ts.
+const PRIVACY_PRODUCER_CLOCK_LAG_MS = 30_000;
 
 /** Private read-binding topology retained without changing the shared command contract. */
 type ReadContext = CommandContext & { stationSerial?: string };
@@ -511,12 +521,12 @@ export class EufyMega extends EventEmitter {
       const timeoutMs = Math.floor(Math.min(15_000, op.deadline - now, op.dispatchAt! + 20_000 - now));
       if (timeoutMs <= 0) return;
       if (afterCurrent === "confirmation") {
-        const result = await this.rtc.refreshInformation(op.station, { timeoutMs });
+        const result = await this.rtc.refreshInformation(op.station, { timeoutMs, source: "guard_confirmation" });
         if (!this.guardOwner().current(op) || !this.rtc.informationResultCurrent(op.station, result)) return;
         const raw = rtcStateParameters(op.station, result.frame, this.registry).get(op.receipt.deviceSn)?.[op.param];
         if (typeof raw === "string" && /^[0-9]+$/.test(raw) && guardModeRequest(raw))
           op.confirmationReadMode = Number(raw);
-      } else await this.refreshDeviceState(op.receipt.deviceSn, { timeoutMs });
+      } else await this.refreshDeviceState(op.receipt.deviceSn, { timeoutMs }, "guard_recovery");
     };
     const started = afterCurrent === "confirmation" ? start() : Promise.resolve().then(start);
     void started.then(completion.resolve, completion.reject);
@@ -539,11 +549,17 @@ export class EufyMega extends EventEmitter {
   private shadowEvidence = new StateEvidenceOwner();
   private shadowEvidenceScope = "";
   private shadowFailures = 0;
+  private readonly privacyConfirmations = new Map<
+    string,
+    (value: boolean, evidence: StateEvidence, identity: RtcReportIdentity | undefined) => void
+  >();
 
   /** Shadow provenance is scoped separately from inventory revisions and contains no account identity. */
   private evidenceOwner(): StateEvidenceOwner {
     const scope = JSON.stringify([this.realtimeEpoch, this.mega.auth?.userId ?? null]);
     if (scope !== this.shadowEvidenceScope) {
+      for (const sn of this.shadowEvidence.pruneStationPrivacy(() => false))
+        this.registry.retireRealtimeParams(sn, [STATION_PRIVACY_PARAM]);
       this.shadowEvidenceScope = scope;
       this.shadowEvidence = new StateEvidenceOwner();
       this.shadowFailures = 0;
@@ -587,7 +603,13 @@ export class EufyMega extends EventEmitter {
     const owner = this.evidenceOwner();
     return Object.fromEntries(
       (device.observedPropertyParameters?.(params) ?? []).flatMap(({ property, paramType, value }) => {
-        const evidence = owner.project(device.sn, paramType, property, value);
+        if (
+          paramType === STATION_PRIVACY_PARAM &&
+          this.stationPrivacyParent(device.sn) &&
+          !owner.hasStationPrivacy(device.sn)
+        )
+          return [];
+        const evidence = owner.project(device.sn, paramType, property, value, device.readRawParameter?.(paramType));
         return evidence ? [[property, evidence]] : [];
       }),
     );
@@ -599,7 +621,10 @@ export class EufyMega extends EventEmitter {
     if (!onlyMissing && ingress.source !== "snapshot")
       for (const [id, value] of Object.entries(params)) this.parameterWrites.get(sn)?.observe(Number(id), value);
     for (const [id, value] of Object.entries(params))
-      if (!onlyMissing || !owner.matches(sn, Number(id), String(value)))
+      if (
+        (Number(id) !== STATION_PRIVACY_PARAM || !owner.hasStationPrivacy(sn)) &&
+        (!onlyMissing || !owner.matches(sn, Number(id), String(value)))
+      )
         owner.record(
           sn,
           Number(id),
@@ -750,6 +775,7 @@ export class EufyMega extends EventEmitter {
     promise: Promise<StateRefreshResult>;
     evidence: StateRefreshSweepEvidence;
   };
+  private readonly stateRefreshAcquisitions = new WeakMap<object, number>();
   /** Successful observations and finite failures in the current realtime generation. */
   private stateRefreshEvidence = emptyStateRefreshEvidence();
   /** Current timer ownership and bounded retry evidence. */
@@ -800,6 +826,16 @@ export class EufyMega extends EventEmitter {
       mega: this.mega,
       accountIdentity: () => this.mega.auth?.userId,
       onRoster: () => {
+        const conflicts = new Set(this.registry.conflicts());
+        const roster = this.registry.list();
+        for (const sn of this.evidenceOwner().pruneStationPrivacy(
+          (target, station, channel) =>
+            this.stationPrivacyParent(target, roster) === station &&
+            !conflicts.has(target) &&
+            !conflicts.has(station) &&
+            this.registry.serialForFrame(station, channel) === target,
+        ))
+          this.registry.retireRealtimeParams(sn, [STATION_PRIVACY_PARAM]);
         this.reconcileStationContexts();
         this.cameraHealthIngress?.roster(this.registry.list());
         this.reconcileFirmwareVersions();
@@ -846,6 +882,12 @@ export class EufyMega extends EventEmitter {
     });
     this.rtc = new RtcCommandRouter({
       scalarParamAllowed: (param) => paramDef("security", param)?.type !== "string",
+      intStringTargetAllowed: (device, station, channel) =>
+        isT8214OnT9000(device.model, station.model) && this.registry.serialForFrame(station.sn, channel) === device.sn,
+      channelPayloadTargetAllowed: (device, station, channel) =>
+        this.stationPrivacyParent(device.sn) === station.sn &&
+        !this.registry.conflicts().some((sn) => sn === device.sn || sn === station.sn) &&
+        this.registry.serialForFrame(station.sn, channel) === device.sn,
       recordings: opts.rtc?.recordings,
       recordingsAllowed: (scope) => this.recordingsAllowed(scope),
       recordingsTopology: () => this.getInventoryScope(),
@@ -861,6 +903,7 @@ export class EufyMega extends EventEmitter {
       commandAckTimeoutMs: opts.rtc?.commandAckTimeoutMs,
       commandTimeoutMs: opts.rtc?.commandTimeoutMs,
       connectTimeoutMs: opts.rtc?.connectTimeoutMs,
+      offerWaitMs: opts.rtc?.offerWaitMs,
       idleCloseMs: opts.rtc?.idleCloseMs,
       sessionRefreshMs: opts.rtc?.sessionRefreshMs,
       recordingTimeZone: opts.rtc?.recordingTimeZone,
@@ -1133,6 +1176,15 @@ export class EufyMega extends EventEmitter {
     deferredShadow?: (() => void)[],
   ): void {
     if (!sn) return;
+    if (
+      !evidenceIngress &&
+      Object.hasOwn(params, STATION_PRIVACY_PARAM) &&
+      (this.stationPrivacyParent(sn) || this.evidenceOwner().hasStationPrivacy(sn))
+    ) {
+      params = { ...params };
+      delete params[STATION_PRIVACY_PARAM];
+      if (!Object.keys(params).length) return;
+    }
     const shadow = deferredShadow ?? [];
     const ingress = evidenceIngress ?? { source: "legacy_unknown", receivedAtMs: receivedAtMs ?? Date.now() };
     shadow.push(() => this.recordStateEvidence(sn, params, ingress));
@@ -1187,35 +1239,86 @@ export class EufyMega extends EventEmitter {
     shadow: (() => void)[],
   ): void {
     const observedAtMs = Date.now();
+    const receivedAtMs = this.rtc.informationFrameReceivedAtMs(frame);
+    type PrivacyRow = StationPrivacyReport & { value: string };
+    const timedPrivacyReports = new Map<string, PrivacyRow>();
+    const untimedPrivacyReports = new Map<string, PrivacyRow>();
     if (rtcReportParameters(stationSn, frame, this.registry).size) this.scheduleReportRefresh(stationSn);
-    for (const [sn, params] of rtcStateParameters(stationSn, frame, this.registry)) {
-      this.cameraHealthIngress.params(sn, params, "hub_report");
-      this.applyRealtimeState(
-        sn,
-        params,
-        "hub_report",
-        this.rtc.informationFrameReceivedAtMs(frame),
-        {
-          source: identity?.readGeneration === undefined ? "rtc_push" : "rtc_readback",
-          receivedAtMs: this.rtc.informationFrameReceivedAtMs(frame) ?? observedAtMs,
-          station: stationSn,
-          sessionGeneration: identity?.sessionGeneration,
-          receiveSequence: identity?.sequence,
-          receivedAtMonotonicMs: identity?.receivedAtMonotonicMs,
-          readGeneration: identity?.readGeneration,
-          readIssuedAtMonotonicMs: identity?.readIssuedAtMonotonicMs,
-        },
-        shadow,
-      );
-      this.guardOwner().observe(stationSn, sn, params, identity?.sessionGeneration, identity?.receivedAtMonotonicMs);
-      this.lateEffects.observe(sn, params);
-      if (identity) this.lateContrary.observe(sn, params, identity);
+    for (const [sn, params] of rtcStateParameters(
+      stationSn,
+      frame,
+      this.registry,
+      (owner, _id, _raw, normalized, privacy) => {
+        if (!privacy) return;
+        if (privacy.changeTimeMs === undefined) untimedPrivacyReports.set(owner, { ...privacy, value: normalized });
+        else if (privacy.changeTimeMs > (timedPrivacyReports.get(owner)?.changeTimeMs ?? 0))
+          timedPrivacyReports.set(owner, { ...privacy, value: normalized });
+      },
+    )) {
+      let privacy: { value: boolean; evidence: StateEvidence } | undefined;
+      if (Object.hasOwn(params, STATION_PRIVACY_PARAM)) {
+        const evidence = this.evidenceOwner();
+        const timed = timedPrivacyReports.get(sn);
+        const untimed = untimedPrivacyReports.get(sn);
+        if (timed || untimed) {
+          delete params[STATION_PRIVACY_PARAM];
+          const conflicts = this.registry.conflicts();
+          if (!conflicts.includes(sn) && !conflicts.includes(stationSn)) {
+            const receipt = {
+              receivedAtMs: receivedAtMs ?? observedAtMs,
+              sessionGeneration: identity?.sessionGeneration,
+              receiveSequence: identity?.sequence,
+            };
+            for (const report of [timed, untimed]) {
+              if (!report) continue;
+              const accepted = evidence.observeStationPrivacy(sn, report.value, stationSn, report, receipt);
+              if (accepted) params[STATION_PRIVACY_PARAM] = report.value;
+              if (accepted !== undefined) {
+                const value = report.value === "1";
+                const sample = evidence.project(sn, STATION_PRIVACY_PARAM, "privacy", value);
+                if (sample?.receivedAtMs === receipt.receivedAtMs) {
+                  if (accepted) privacy = { value, evidence: sample };
+                  if (report.changeTimeMs !== undefined && report.changeTimeMs === sample.producerTimeMs)
+                    this.privacyConfirmations.get(sn)?.(value, sample, identity);
+                }
+              }
+              if (accepted !== undefined) break;
+            }
+          }
+        } else if (this.stationPrivacyParent(sn) || evidence.hasStationPrivacy(sn))
+          delete params[STATION_PRIVACY_PARAM];
+        if (!Object.keys(params).length && !privacy) continue;
+      }
+      if (Object.keys(params).length) {
+        this.cameraHealthIngress.params(sn, params, "hub_report");
+        this.applyRealtimeState(
+          sn,
+          params,
+          "hub_report",
+          receivedAtMs,
+          {
+            source: identity?.readGeneration === undefined ? "rtc_push" : "rtc_readback",
+            receivedAtMs: receivedAtMs ?? observedAtMs,
+            station: stationSn,
+            sessionGeneration: identity?.sessionGeneration,
+            receiveSequence: identity?.sequence,
+            receivedAtMonotonicMs: identity?.receivedAtMonotonicMs,
+            readGeneration: identity?.readGeneration,
+            readIssuedAtMonotonicMs: identity?.readIssuedAtMonotonicMs,
+          },
+          shadow,
+        );
+        this.guardOwner().observe(stationSn, sn, params, identity?.sessionGeneration, identity?.receivedAtMonotonicMs);
+        this.lateEffects.observe(sn, params);
+        if (identity) this.lateContrary.observe(sn, params, identity);
+      }
       const device = this.liveDevices.get(sn)?.deref();
       const properties = Object.fromEntries(
         (device?.observedProperties(params) ?? []).flatMap(({ property, value }) =>
           value === undefined ? [] : [[property, value]],
         ),
       );
+      if (privacy) properties.privacy = privacy.value;
       if (Object.keys(properties).length) {
         const context = this.rtc.getCommandTarget(sn);
         if (context)
@@ -1230,6 +1333,7 @@ export class EufyMega extends EventEmitter {
           source: "rtc",
           observedAtMs,
           properties,
+          ...(privacy ? { evidence: { privacy: privacy.evidence } } : {}),
         });
       }
     }
@@ -1524,7 +1628,12 @@ export class EufyMega extends EventEmitter {
     const generation = this.realtimeGeneration;
     if (!generation || !this.automaticInformationAllowed()) return;
     const combined = AbortSignal.any([signal, generation.abort.signal]);
-    const result = await this.rtc.refreshInformation(station, { signal: combined, timeoutMs, ...options });
+    const result = await this.rtc.refreshInformation(station, {
+      signal: combined,
+      timeoutMs,
+      ...options,
+      source: "late_effect",
+    });
     if (generation !== this.realtimeGeneration || combined.aborted) return;
     return { ...result, deviceParams: Object.fromEntries(rtcStateParameters(station, result.frame, this.registry)) };
   }
@@ -1584,7 +1693,7 @@ export class EufyMega extends EventEmitter {
         if (this.reportRefreshes.get(stationSn) === entry) this.reportRefreshes.delete(stationSn);
         return;
       }
-      entry.promise = this.refreshAutomaticState(stationSn, generation);
+      entry.promise = this.refreshAutomaticState(stationSn, generation, "report_refresh");
       void entry.promise
         .catch((error) => {
           if (generation.epoch === this.realtimeEpoch && !generation.abort.signal.aborted) {
@@ -1605,15 +1714,21 @@ export class EufyMega extends EventEmitter {
   private async refreshAutomaticState(
     station: string,
     generation: RealtimeGeneration,
+    source: StateRefreshTrigger | "report_refresh",
+    timeoutMs = 15_000,
   ): ReturnType<EufyMega["refreshDeviceState"]> {
-    const deadline = Date.now() + 15_000;
+    const deadline = Date.now() + timeoutMs;
     const { epoch, abort } = generation;
     try {
-      return await this.refreshDeviceState(station, {
-        signal: abort.signal,
-        timeoutMs: deadline - Date.now(),
-        waitForRenewal: true,
-      });
+      return await this.refreshDeviceState(
+        station,
+        {
+          signal: abort.signal,
+          timeoutMs: deadline - Date.now(),
+          waitForRenewal: true,
+        },
+        source,
+      );
     } catch (error) {
       const remaining = deadline - Date.now();
       if (
@@ -1624,11 +1739,15 @@ export class EufyMega extends EventEmitter {
       )
         throw error;
       this.stateRefreshEvidence.renewalRetries++;
-      return this.refreshDeviceState(station, {
-        signal: abort.signal,
-        timeoutMs: remaining,
-        waitForRenewal: true,
-      });
+      return this.refreshDeviceState(
+        station,
+        {
+          signal: abort.signal,
+          timeoutMs: remaining,
+          waitForRenewal: true,
+        },
+        source,
+      );
     }
   }
 
@@ -1687,10 +1806,13 @@ export class EufyMega extends EventEmitter {
   async refreshDeviceState(
     sn: string,
     opts: { signal?: AbortSignal; timeoutMs?: number; waitForRenewal?: boolean } = {},
+    source: InformationReadSource = "explicit",
   ): Promise<{ notificationCorrelation: "temporal-only"; devicesUpdated: number; parametersUpdated: number }> {
     const epoch = this.realtimeEpoch;
     const startedAtMs = Date.now();
     let phase: StateRefreshOperationEvidence["phase"] = "validation";
+    let acquisitionId: number | undefined;
+    let parameters: number | undefined;
     let completed = false;
     let superseded = false;
     let failure: StateRefreshFailure | null = null;
@@ -1705,7 +1827,8 @@ export class EufyMega extends EventEmitter {
       if (!station || !RtcCommandRouter.claimsDevice(station))
         throw new Error("State refresh is unavailable for this device");
       phase = "transport";
-      const result = await this.rtc.refreshInformation(station.sn, opts);
+      const result = await this.rtc.refreshInformation(station.sn, { ...opts, source });
+      acquisitionId = result.acquisitionId;
       if (
         epoch !== this.realtimeEpoch ||
         opts.signal?.aborted ||
@@ -1729,11 +1852,14 @@ export class EufyMega extends EventEmitter {
             this.emit("deviceState", this.deviceState(deviceSn));
         }
       completed = true;
-      return {
+      parameters = [...updates.values()].reduce((count, params) => count + Object.keys(params).length, 0);
+      const response = {
         notificationCorrelation: result.notificationCorrelation,
         devicesUpdated: updates.size,
-        parametersUpdated: [...updates.values()].reduce((count, params) => count + Object.keys(params).length, 0),
+        parametersUpdated: parameters,
       };
+      if (acquisitionId !== undefined) this.stateRefreshAcquisitions.set(response, acquisitionId);
+      return response;
     } catch (error) {
       superseded = isRenewalInformationRead(error);
       failure = stateRefreshFailure(error);
@@ -1741,6 +1867,8 @@ export class EufyMega extends EventEmitter {
     } finally {
       if (epoch === this.realtimeEpoch) {
         const evidence: StateRefreshOperationEvidence = {
+          ...(acquisitionId !== undefined && { acquisitionId }),
+          ...(parameters !== undefined && { parameters }),
           startedAtMs,
           finishedAtMs: Date.now(),
           phase,
@@ -1938,10 +2066,11 @@ export class EufyMega extends EventEmitter {
         const abort = new AbortController();
         this.observationReads.add(abort);
         try {
-          await this.refreshDeviceState(sn, {
-            signal: abort.signal,
-            timeoutMs: Math.min(15_000, deadline - Date.now()),
-          });
+          await this.refreshDeviceState(
+            sn,
+            { signal: abort.signal, timeoutMs: Math.min(15_000, deadline - Date.now()) },
+            "post_command",
+          );
         } catch {
           if (epoch !== this.realtimeEpoch) return false;
         } finally {
@@ -2241,6 +2370,13 @@ export class EufyMega extends EventEmitter {
         // An unresolved channel (NaN) would be written as channel 0 on the wire and could address another device.
         if ("channel" in cmd && typeof cmd.channel === "number" && !Number.isInteger(cmd.channel))
           throw new Error("Command requires a resolved device channel");
+
+        if (cmd.kind === "set-channel-payload") {
+          invocation?.preparation?.finish("transport_handoff");
+          const receipt = await this.writeStationPrivacy(sn, cmd);
+          if (invocation) invocation.receipt = receipt;
+          return;
+        }
 
         const target = this.rtcDevice(sn);
         if (
@@ -2701,6 +2837,92 @@ export class EufyMega extends EventEmitter {
     return claims.rtcDevice || claims.rtcMedia ? target : undefined;
   }
 
+  /** Only this model pair uses station 6250 as the authoritative privacy value. */
+  private stationPrivacyParent(sn: string, roster = this.registry.list()): string | undefined {
+    const camera = roster.find((device) => device.sn === sn);
+    if (!camera) return undefined;
+    const parent = stationOf(camera);
+    if (parent === sn) return undefined;
+    const station = roster.find((device) => device.sn === parent);
+    return station && RtcCommandRouter.claimsDevice(station) && isT8416OnT9000(camera.model, station.model)
+      ? parent
+      : undefined;
+  }
+
+  /** An attached privacy switch starts unknown until a qualified station report arrives. */
+  private withoutCloudPrivacy(sn: string, params: Record<number, string>): Record<number, string> {
+    if (!Object.hasOwn(params, STATION_PRIVACY_PARAM) || !this.stationPrivacyParent(sn)) return params;
+    const { [STATION_PRIVACY_PARAM]: _privacy, ...rest } = params;
+    return rest;
+  }
+
+  /** Serialize each station's privacy writes through confirmation. Only the accepted timed report confirms. */
+  private async writeStationPrivacy(
+    sn: string,
+    cmd: Extract<Command, { kind: "set-channel-payload" }>,
+  ): Promise<CommandReceipt> {
+    const station = this.stationPrivacyParent(sn);
+    if (!station) throw new CapabilityNotSupportedError(sn, "privacy");
+    const epoch = this.realtimeEpoch;
+    const account = this.mega.auth?.userId;
+    const current = () =>
+      epoch === this.realtimeEpoch && account === this.mega.auth?.userId && this.stationPrivacyParent(sn) === station;
+    return this.enqueueStateTransition(JSON.stringify(["station-privacy", station]), async () => {
+      if (!current() || this.registry.serialForFrame(station, cmd.channel) !== sn)
+        throw new Error("RTC privacy target changed before send");
+      const confirmation = Promise.withResolvers<boolean>();
+      const expected = cmd.payload.switch === 1;
+      let sent: { at: number; monotonic: number; generation: number; floor?: number } | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const observe = (value: boolean, evidence: StateEvidence, identity: RtcReportIdentity | undefined) => {
+        if (
+          sent &&
+          current() &&
+          value === expected &&
+          identity?.sessionGeneration === sent.generation &&
+          identity.receivedAtMonotonicMs >= sent.monotonic &&
+          evidence.producerTimeMs !== null &&
+          evidence.producerTimeMs >= Math.floor(sent.at / 1000) * 1000 - PRIVACY_PRODUCER_CLOCK_LAG_MS &&
+          evidence.producerTimeMs > (sent.floor ?? 0)
+        )
+          confirmation.resolve(true);
+      };
+      this.privacyConfirmations.set(sn, observe);
+      try {
+        const receipt = await this.rtc.dispatchCommandWithReceipt(sn, cmd, {
+          deadlineAtMs: Date.now() + this.rtc.commandTimeoutMs,
+          onSent: (at) => {
+            const scope = this.rtc.getSessionScope(sn);
+            if (scope?.station === station)
+              sent = {
+                at,
+                monotonic: performance.now(),
+                generation: scope.sessionGeneration,
+                floor: this.evidenceOwner().stationPrivacyTimedFloor(sn),
+              };
+          },
+        });
+        timer = setTimeout(() => confirmation.resolve(false), PRIVACY_CONFIRMATION_MS);
+        if (
+          (await confirmation.promise) &&
+          current() &&
+          this.rtc.getSessionScope(sn)?.sessionGeneration === sent?.generation
+        )
+          return Object.freeze({ ...receipt, effect: "confirmed_report" });
+        throw new StateConvergenceError({
+          sn,
+          property: "privacy",
+          param: STATION_PRIVACY_PARAM,
+          expected,
+          timeoutMs: PRIVACY_CONFIRMATION_MS,
+        });
+      } finally {
+        clearTimeout(timer);
+        if (this.privacyConfirmations.get(sn) === observe) this.privacyConfirmations.delete(sn);
+      }
+    });
+  }
+
   /** Existing RTC route predicates evaluated against the same retained roster snapshot. */
   private cachedRtcClaims(
     target: EufyDevice,
@@ -2897,6 +3119,7 @@ export class EufyMega extends EventEmitter {
     const current = () => epoch === this.realtimeEpoch && account === this.mega.auth?.userId;
     await this.awaitFirstRealtimeState(sn);
     if (!current()) throw new Error("Device construction superseded by account or runtime change");
+    this.evidenceOwner();
     const revisions = new Map(this.deviceRevisions(sn));
     const rec = await this.registry.record(sn);
     if (!current()) throw new Error("Device construction superseded by account or runtime change");
@@ -2910,7 +3133,11 @@ export class EufyMega extends EventEmitter {
       if (value === undefined) throw new Error("Device construction superseded by unavailable parameter");
       advanced[id] = value;
     }
-    const reconciled = { ...rec, dpParams: { ...rec.dpParams, ...advanced } };
+    const reconciled = {
+      ...rec,
+      params: this.withoutCloudPrivacy(sn, rec.params ?? {}),
+      dpParams: { ...rec.dpParams, ...advanced },
+    };
     const dev = Device.fromRecord(sn, reconciled, this.opts.logger);
     dev.applyParams(reconciled.dpParams);
     const cloudParams = this.registry.list().find((record) => record.sn === sn)?.params ?? rec.params;
@@ -2946,7 +3173,10 @@ export class EufyMega extends EventEmitter {
               if (epoch !== this.realtimeEpoch) return;
               if (polled !== this.polledReads.get(dev)) continue;
               const params: RawParams = {};
-              for (const [key, value] of Object.entries({ ...fresh.params, ...fresh.dpParams })) {
+              for (const [key, value] of Object.entries({
+                ...this.withoutCloudPrivacy(sn, fresh.params ?? {}),
+                ...fresh.dpParams,
+              })) {
                 const id = Number(key);
                 if (revisions.get(id) === this.realtimeParamIds.get(dev)?.get(id)) params[id] = value;
               }
@@ -2965,11 +3195,11 @@ export class EufyMega extends EventEmitter {
     this.runShadow(() => {
       this.recordStateEvidence(
         sn,
-        { ...rec.params, ...reconciled.dpParams },
+        { ...reconciled.params, ...reconciled.dpParams },
         { source: "snapshot", receivedAtMs: null },
         true,
       );
-      this.projectStateEvidence(dev, { ...rec.params, ...reconciled.dpParams });
+      this.projectStateEvidence(dev, { ...reconciled.params, ...reconciled.dpParams });
     });
     return dev;
   }
@@ -3124,7 +3354,10 @@ export class EufyMega extends EventEmitter {
     return {
       ...this.stateRefreshEvidence,
       cloudPoll: this.getCloudPollDiagnostics(),
-      recent: this.stateRefreshEvidence.recent.map((entry) => ({ ...entry })),
+      recent: this.stateRefreshEvidence.recent.map((entry) => ({
+        ...entry,
+        acquisitionIds: [...entry.acquisitionIds],
+      })),
       operations: this.stateRefreshEvidence.operations.map((entry) => ({ ...entry })),
       lastOperationFailure: this.stateRefreshEvidence.lastOperationFailure
         ? { ...this.stateRefreshEvidence.lastOperationFailure }
@@ -3153,9 +3386,14 @@ export class EufyMega extends EventEmitter {
     };
   }
 
-  /** Passive actual connection stages and bounded terminal evidence across realtime resets. */
+  /** Passive connection stages and bounded terminal and failed histories across realtime resets. */
   getRtcConnectionDiagnostics() {
     return this.rtc.getConnectionDiagnostics();
+  }
+
+  /** Passive end evidence for recent established station command owners. */
+  getRtcOwnerSessionEndDiagnostics() {
+    return this.rtc.getOwnerSessionEndDiagnostics();
   }
 
   /** Passive counters for bounded station-session replacement attempts. */
@@ -3228,6 +3466,7 @@ export class EufyMega extends EventEmitter {
     generation.stateRefreshDeferrals = undefined;
     generation.stateRefreshPlaybackDeferrals = undefined;
     const evidence: StateRefreshSweepEvidence = {
+      acquisitionIds: [],
       startedAtMs: Date.now(),
       finishedAtMs: 0,
       trigger,
@@ -3265,10 +3504,15 @@ export class EufyMega extends EventEmitter {
           if (epoch !== this.realtimeEpoch || abort.signal.aborted) return { refreshed: false, retiredSession: false };
           try {
             const result = await (this.reportRefreshes.get(station)?.promise ??
-              this.refreshAutomaticState(station, generation));
+              this.refreshAutomaticState(station, generation, trigger, trigger === "scheduled" ? 20_000 : undefined));
             if (epoch !== this.realtimeEpoch || abort.signal.aborted)
               return { refreshed: false, retiredSession: false };
             parameters += result.parametersUpdated;
+            const acquisitionId = this.stateRefreshAcquisitions.get(result);
+            if (acquisitionId !== undefined && !evidence.acquisitionIds.includes(acquisitionId)) {
+              evidence.acquisitionIds.push(acquisitionId);
+              if (evidence.acquisitionIds.length > 20) evidence.acquisitionIds.shift();
+            }
             if (result.parametersUpdated === 0) {
               refreshed = false;
               qualified = false;
@@ -3347,7 +3591,7 @@ export class EufyMega extends EventEmitter {
           )
         : failures === 1 && retiredSession
           ? interval
-          : Math.min(interval * 2 ** failures, 600_000);
+          : Math.min(interval * 2 ** Math.min(failures, 1), 600_000);
     const scheduledAtMs = Date.now();
     this.stateRefreshEvidence.schedules.push({
       scheduledAtMs,
@@ -3533,11 +3777,16 @@ export class EufyMega extends EventEmitter {
       if (epoch !== this.realtimeEpoch) return;
       const params = diff.params.filter((change) => {
         const device = this.liveDevices.get(change.deviceSn)?.deref();
+        // Cloud privacy receipts carry no qualified producer ordering against the station row.
         return (
           Math.max(
             device ? (this.realtimeParamIds.get(device)?.get(change.paramType) ?? 0) : 0,
             this.deviceRevisions(change.deviceSn).get(change.paramType) ?? 0,
-          ) <= revision && !this.retainCompositeReport(change)
+          ) <= revision &&
+          (change.paramType !== STATION_PRIVACY_PARAM ||
+            (!this.stationPrivacyParent(change.deviceSn) &&
+              !this.evidenceOwner().hasStationPrivacy(change.deviceSn))) &&
+          !this.retainCompositeReport(change)
         );
       });
       const reconciled = this.reconcilePolledReads(params);
@@ -3595,7 +3844,7 @@ export class EufyMega extends EventEmitter {
             : Object.hasOwn(raw, "parent_sn") || Object.hasOwn(raw, "station_sn")
               ? ""
               : oldContext?.stationSerial,
-        params: cached.params ?? {},
+        params: this.withoutCloudPrivacy(cached.sn, cached.params ?? {}),
         paramUpdatedAt: cached.paramUpdatedAt ?? {},
       };
       const previousNamespace = namespaceForCodec(dev.codec);
@@ -4954,6 +5203,7 @@ export class EufyMega extends EventEmitter {
     this.propertyPreparations.clear();
     this.commandIntents.close();
     this.realtimeEpoch++;
+    this.evidenceOwner();
     for (const writes of this.parameterWrites.values()) writes.reset();
     this.guardOwner();
     this.cloudPollInFlight = 0;

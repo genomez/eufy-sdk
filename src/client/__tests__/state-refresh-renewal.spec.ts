@@ -212,7 +212,7 @@ describe("automatic state refresh across local renewal adoption", () => {
     const renewal = f.renew();
     const read = mode === "sweep" ? f.sweep() : (await f.report()).read;
     const startedAt = Date.now();
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(mode === "sweep" ? 7_000 : 2_000);
     f.sessions[1]!.answerLimit = 1;
     f.sessions[1]!.open();
     await renewal;
@@ -241,7 +241,7 @@ describe("automatic state refresh across local renewal adoption", () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     const result = await outcome;
-    expect(Date.now() - startedAt).toBe(15_000);
+    expect(Date.now() - startedAt).toBe(mode === "sweep" ? 20_000 : 15_000);
     if (mode === "sweep") expect(result).toMatchObject({ refreshed: false });
     else expect(result).toBeInstanceOf(Error);
     expect(f.eufy.getStateRefreshDiagnostics()).toMatchObject({ renewalRetries: 1 });
@@ -256,7 +256,7 @@ describe("automatic state refresh across local renewal adoption", () => {
     const reads = vi.spyOn(f.client.rtc, "refreshInformation").mockImplementation(async (...args) => {
       const result = await original(...args);
       await f.renew();
-      vi.setSystemTime(Date.now() + 15_000);
+      vi.setSystemTime(Date.now() + 20_000);
       return result;
     });
     expect(await f.sweep()).toMatchObject({ refreshed: false });

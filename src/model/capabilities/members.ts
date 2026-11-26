@@ -132,7 +132,7 @@ export interface ValueMember {
   requires?: readonly number[];
   /** Install the write only when this member's family-valid primary param or read alias was reported. */
   requiresRead?: true;
-  /** Keep the dictionary state when this context-specific member is unavailable. */
+  /** Keep the dictionary state when this context-specific read is unavailable. */
   retainWhenUnavailable?: true;
   /** A write requires a parseable reported config, independently of read availability. */
   writeAvailable?: (ctx: AvailabilityContext) => boolean;

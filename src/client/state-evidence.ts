@@ -7,6 +7,9 @@ import {
   type StateEvidence,
 } from "../core/state-evidence.js";
 
+export const STATION_PRIVACY_PARAM = 6250;
+export type StationPrivacyReport = { channel: number; changeTimeMs?: number; periodic: boolean };
+
 /** Wire facts are unqualified unless their ordering or fresh-sample contract is established. */
 export interface EvidenceIngress {
   source: EvidenceSource;
@@ -50,6 +53,10 @@ type Row = {
 };
 const LIMIT = 2048;
 const SESSION_LIMIT = 256;
+const PRIVACY_VALUES = new Set(["0", "1", "false", "true"]);
+const STATION_PRIVACY_TIMED_HOLD_MS = 60_000;
+/** Privacy is a boolean; the cloud spells it "0"/"1" and RTC decoding can spell it "false"/"true". */
+const privacyBit = (value: string) => (value === "1" || value === "true" ? "1" : "0");
 const increment = (value: number) => Math.min(Number.MAX_SAFE_INTEGER, value + 1);
 const ordinal = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
@@ -57,6 +64,18 @@ const ordinal = (value: unknown): value is number => Number.isSafeInteger(value)
 export class StateEvidenceOwner {
   readonly runtimeGeneration = randomUUID();
   private rows = new Map<string, Row>();
+  private readonly stationPrivacy = new Map<
+    string,
+    {
+      value: string;
+      station: string;
+      channel: number;
+      evidence: StateEvidence & { receivedAtMs: number };
+      /** Latest accepted timed change, retained across untimed replacements. */
+      lastTimedProducerTimeMs?: number;
+      timedReceivedAtMs?: number;
+    }
+  >();
   private sessions = new Map<string, number>();
   private readonly diagnosticSalt = randomBytes(32);
   private nextIntent = 0;
@@ -153,6 +172,103 @@ export class StateEvidenceOwner {
   cachedIngress(target: string, param: number, value: string): EvidenceIngress | undefined {
     const cloud = this.rows.get(JSON.stringify([target, param]))?.cloud;
     return cloud?.value === this.boundedValue(value) ? cloud.ingress : undefined;
+  }
+
+  hasStationPrivacy(target: string): boolean {
+    return this.stationPrivacy.has(target);
+  }
+
+  /** The newest timed row, including after an untimed report supplants its value. */
+  stationPrivacyTimedFloor(target: string): number | undefined {
+    return this.stationPrivacy.get(target)?.lastTimedProducerTimeMs;
+  }
+
+  /** Only a currently owned camera channel may retain its station report. */
+  pruneStationPrivacy(isOwned: (target: string, station: string, channel: number) => boolean): string[] {
+    const retired: string[] = [];
+    for (const [target, { station, channel }] of this.stationPrivacy) {
+      if (isOwned(target, station, channel)) continue;
+      this.stationPrivacy.delete(target);
+      retired.push(target);
+    }
+    return retired;
+  }
+
+  /**
+   * Timed changes protect privacy from untimed conflicts for 60 seconds after receipt.
+   * An untimed replacement requires a strictly newer change time to accept a timed row again.
+   * Returns true for a new revision and false when the revision is retained.
+   * An unusable timed row returns undefined to allow an untimed row from the same frame.
+   */
+  observeStationPrivacy(
+    target: string,
+    value: string,
+    station: string,
+    { channel, changeTimeMs, periodic }: StationPrivacyReport,
+    ingress: Pick<EvidenceIngress, "receivedAtMs" | "sessionGeneration" | "receiveSequence">,
+  ): boolean | undefined {
+    const { receivedAtMs, sessionGeneration, receiveSequence } = ingress;
+    if (!ordinal(receivedAtMs) || (changeTimeMs !== undefined && changeTimeMs > receivedAtMs + 30_000))
+      return undefined;
+    const receipt = {
+      receivedAtMs,
+      sessionGeneration: sessionGeneration ?? null,
+      receiveSequence: receiveSequence ?? null,
+    };
+    const previous = this.stationPrivacy.get(target);
+    let lastTimedProducerTimeMs: number | undefined;
+    if (previous?.station === station && previous.channel === channel) {
+      const { producerTimeMs } = previous.evidence;
+      lastTimedProducerTimeMs = previous.lastTimedProducerTimeMs;
+      const newer =
+        changeTimeMs !== undefined && (lastTimedProducerTimeMs === undefined || changeTimeMs > lastTimedProducerTimeMs);
+      if (changeTimeMs !== undefined && !newer && changeTimeMs !== producerTimeMs) return undefined;
+      if (value === previous.value && (periodic || !newer || producerTimeMs === null)) {
+        if (receivedAtMs > previous.evidence.receivedAtMs) Object.assign(previous.evidence, receipt);
+        if (newer) {
+          previous.lastTimedProducerTimeMs = changeTimeMs;
+          previous.timedReceivedAtMs = Math.max(previous.timedReceivedAtMs ?? 0, receivedAtMs);
+          previous.evidence.producerTimeMs = changeTimeMs;
+          previous.evidence.producerDomain = "device_sample_time";
+        }
+        return false;
+      }
+      if (
+        changeTimeMs === undefined &&
+        previous.timedReceivedAtMs !== undefined &&
+        receivedAtMs - previous.timedReceivedAtMs < STATION_PRIVACY_TIMED_HOLD_MS
+      )
+        return false;
+      if (!newer && receivedAtMs < previous.evidence.receivedAtMs) return false;
+    }
+    this.stationPrivacy.set(target, {
+      value,
+      station,
+      channel,
+      lastTimedProducerTimeMs: changeTimeMs ?? lastTimedProducerTimeMs,
+      timedReceivedAtMs: changeTimeMs === undefined ? undefined : receivedAtMs,
+      evidence: {
+        version: 1,
+        runtimeGeneration: this.runtimeGeneration,
+        ...receipt,
+        source: "rtc_push",
+        producerTimeMs: changeTimeMs ?? null,
+        producerSequence: null,
+        producerDomain: changeTimeMs === undefined ? null : "device_sample_time",
+        readGeneration: null,
+        correlation: "none",
+        intentGeneration: null,
+        dispatchRevision: null,
+        revision: (this.revision = increment(this.revision)),
+        status: "current",
+        decision: "current",
+        reason: "qualified_sample",
+        confirmationEligible: false,
+        readIssuedAfterDispatch: false,
+        offProof: null,
+      },
+    });
+    return true;
   }
 
   record(target: string, param: number, value: string, input: EvidenceIngress): void {
@@ -315,9 +431,63 @@ export class StateEvidenceOwner {
     this.reasons[e.reason] = increment(this.reasons[e.reason] ?? 0);
   }
 
-  /** Typed projection uses the model's scalar decoder and preserves original ingress identity. */
-  project(target: string, param: number, property: string, value: unknown): StateEvidence | undefined {
+  /**
+   * Project privacy evidence without recording a shadow decision.
+   * A newer cloud receipt that disagrees with the reported value yields explicit stale
+   * evidence, so consumers cannot fall back to an older matching receipt.
+   */
+  private projectPrivacy(row: Row, reported: string): StateEvidence | undefined {
+    if (!PRIVACY_VALUES.has(reported)) return undefined;
+    const latest = row.latest?.evidence;
+    const cloud = row.cloud;
+    const receipt = cloud?.ingress.receivedAtMs;
+    if (cloud && ordinal(receipt) && (latest?.receivedAtMs == null || receipt > latest.receivedAtMs)) {
+      // Compare decoded booleans, not spellings. A disagreeing newer cloud receipt is
+      // explicit stale evidence (not absent) so consumers cannot keep an older receipt.
+      const conflict = !PRIVACY_VALUES.has(cloud.value) || privacyBit(cloud.value) !== privacyBit(reported);
+      const producerTime = cloud.ingress.producerTimeMs;
+      return {
+        version: 1,
+        runtimeGeneration: this.runtimeGeneration,
+        sessionGeneration: null,
+        source: "cloud_poll",
+        receivedAtMs: receipt,
+        receiveSequence: null,
+        producerTimeMs: ordinal(producerTime) ? producerTime : null,
+        producerSequence: null,
+        producerDomain: cloud.ingress.producerDomain === "cloud_update_time" ? "cloud_update_time" : null,
+        readGeneration: null,
+        correlation: "none",
+        intentGeneration: null,
+        dispatchRevision: null,
+        // The receipt can advance without a new decision revision.
+        revision: latest?.revision ?? 1,
+        status: conflict ? "stale" : "uncertain",
+        decision: "uncertain",
+        reason: conflict ? "producer_conflict" : "no_sample_order",
+        confirmationEligible: false,
+        readIssuedAfterDispatch: false,
+        offProof: null,
+      };
+    }
+    return row.latest?.value === reported ? structuredClone(latest) : undefined;
+  }
+
+  /** Typed projection preserves ingress identity. */
+  project(
+    target: string,
+    param: number,
+    property: string,
+    value: unknown,
+    raw?: string | number | boolean,
+  ): StateEvidence | undefined {
     const row = this.rows.get(JSON.stringify([target, param]));
+    if (param === STATION_PRIVACY_PARAM && property === "privacy") {
+      if (typeof value !== "boolean") return undefined;
+      const station = this.stationPrivacy.get(target);
+      if (station) return station.value === String(Number(value)) ? structuredClone(station.evidence) : undefined;
+      return row ? this.projectPrivacy(row, String(raw)) : undefined;
+    }
     if (!row?.latest) return undefined;
     const e = structuredClone(row.latest.evidence);
     if (

@@ -28,6 +28,153 @@ const ordered = (sequence: number, overrides: Partial<EvidenceIngress> = {}) =>
 
 afterEach(() => vi.restoreAllMocks());
 
+describe("privacy receipt projection", () => {
+  const target = "synthetic-camera";
+  const privacy = 6250;
+
+  it.each([101_000, 102_000])("preserves timed RTC evidence over a cloud receipt at %i", (cloudTime) => {
+    const owner = new StateEvidenceOwner();
+    owner.record(target, privacy, "1", ingress());
+    owner.record(target, privacy, "0", ingress({ receivedAtMs: 102_000, receiveSequence: 2 }));
+    owner.captureCloud(target, { [privacy]: "0" }, {}, cloudTime);
+
+    expect(owner.project(target, privacy, "privacy", false, "0")).toMatchObject({
+      source: "rtc_push",
+      receivedAtMs: 102_000,
+    });
+  });
+
+  it("marks evidence stale during repeated cloud disagreement until a newer RTC readback", () => {
+    const owner = new StateEvidenceOwner();
+    owner.captureCloud(target, { [privacy]: "1" }, {}, 99_000);
+    owner.record(target, privacy, "0", ingress());
+    const previous = owner.project(target, privacy, "privacy", false, "0");
+    expect(previous).toMatchObject({ source: "rtc_push", receivedAtMs: 100_000 });
+    const before = owner.diagnostics();
+
+    for (const receipt of [101_000, 102_000]) {
+      owner.captureCloud(target, { [privacy]: "1" }, {}, receipt);
+      expect(owner.project(target, privacy, "privacy", false, "0")).toMatchObject({
+        source: "cloud_poll",
+        receivedAtMs: receipt,
+        status: "stale",
+        reason: "producer_conflict",
+      });
+    }
+    expect(owner.diagnostics()).toEqual(before);
+
+    owner.record(
+      target,
+      privacy,
+      "0",
+      ingress({
+        source: "rtc_readback",
+        receivedAtMs: 103_000,
+        receivedAtMonotonicMs: 130,
+        receiveSequence: 2,
+        readGeneration: 1,
+        readIssuedAtMonotonicMs: 120,
+        freshSampleContract: true,
+      }),
+    );
+    expect(owner.project(target, privacy, "privacy", false, "0")).toMatchObject({
+      source: "rtc_readback",
+      receivedAtMs: 103_000,
+      correlation: "verified",
+    });
+  });
+
+  it("treats differently spelled equal privacy values as agreement", () => {
+    const owner = new StateEvidenceOwner();
+    owner.record(target, privacy, "true", ingress());
+    owner.captureCloud(target, { [privacy]: "1" }, {}, 101_000);
+    expect(owner.project(target, privacy, "privacy", true, "true")).toMatchObject({
+      source: "cloud_poll",
+      receivedAtMs: 101_000,
+      status: "uncertain",
+    });
+    owner.captureCloud(target, { [privacy]: "0" }, {}, 102_000);
+    expect(owner.project(target, privacy, "privacy", true, "true")).toMatchObject({ status: "stale" });
+  });
+
+  it("keeps newer or equally timed RTC evidence over a disagreeing cloud receipt", () => {
+    const owner = new StateEvidenceOwner();
+    owner.captureCloud(target, { [privacy]: "1" }, {}, 100_000);
+    owner.record(target, privacy, "0", ingress());
+    expect(owner.project(target, privacy, "privacy", false, "0")).toMatchObject({
+      source: "rtc_push",
+      receivedAtMs: 100_000,
+    });
+  });
+
+  it("adopts timed cloud evidence once the model applies a cloud transition", () => {
+    const owner = new StateEvidenceOwner();
+    owner.record(target, privacy, "0", ingress());
+    owner.captureCloud(target, { [privacy]: "1" }, {}, 101_000);
+
+    expect(owner.project(target, privacy, "privacy", false, "0")).toMatchObject({ status: "stale" });
+
+    owner.record(target, privacy, "1", owner.cachedIngress(target, privacy, "1")!);
+    expect(owner.project(target, privacy, "privacy", true, "1")).toMatchObject({
+      source: "cloud_poll",
+      receivedAtMs: 101_000,
+    });
+  });
+
+  it("refreshes a matching cloud receipt without touching other evidence, sessions, intents or counters", () => {
+    const owner = new StateEvidenceOwner();
+    const initialLight = sample(owner, true, ordered(1));
+    owner.record(target, 1224, "1", ingress());
+    const initialArm = owner.project(target, 1224, "armingMode", 1);
+    const scope = { station: "synthetic-station", sessionGeneration: 1 };
+    owner.dispatched(target, 1400, false, 110, "light", scope);
+    owner.dispatched(target, privacy, false, 110, "privacy", scope);
+    owner.record(target, privacy, "0", ingress());
+    owner.captureCloud(target, { [privacy]: "0" }, {}, 101_000);
+    const before = owner.diagnostics();
+    vi.spyOn(performance, "now").mockReturnValue(150);
+
+    for (let index = 0; index < 40; index++) {
+      const receivedAtMs = 102_000 + index;
+      owner.captureCloud(target, { [privacy]: "0" }, {}, receivedAtMs);
+      const result = owner.project(target, privacy, "privacy", false, "0");
+      expect(result).toMatchObject({ source: "cloud_poll", receivedAtMs, confirmationEligible: false });
+      expect(owner.project(target, privacy, "privacy", false, "0")).toEqual(result);
+      expect(owner.project(target, privacy, "privacy", true, "1")).toMatchObject({ status: "stale", reason: "producer_conflict" });
+    }
+    expect(owner.diagnostics()).toEqual(before);
+    expect(owner.project(target, 1400, "light", true)).toEqual(initialLight);
+    expect(owner.project(target, 1224, "armingMode", 1)).toEqual(initialArm);
+
+    const readback = ingress({
+      source: "rtc_readback",
+      receivedAtMs: 103_000,
+      receivedAtMonotonicMs: 160,
+      receiveSequence: 2,
+      readGeneration: 1,
+      readIssuedAtMonotonicMs: 120,
+      freshSampleContract: true,
+    });
+    owner.record(target, privacy, "0", readback);
+    expect(owner.project(target, privacy, "privacy", false, "0")).toMatchObject({
+      source: "rtc_readback",
+      correlation: "verified",
+      confirmationEligible: true,
+      intentGeneration: 2,
+      dispatchRevision: 2,
+      revision: 4,
+    });
+    expect(sample(owner, false, readback)).toMatchObject({
+      correlation: "verified",
+      confirmationEligible: true,
+      intentGeneration: 1,
+      dispatchRevision: 2,
+      offProof: { eligible: true },
+      revision: 5,
+    });
+  });
+});
+
 describe("shadow evidence policy", () => {
   it.each([true, false])("keeps unorderable %s then contrary report uncertain", (initial) => {
     const owner = new StateEvidenceOwner();

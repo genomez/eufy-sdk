@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EufyDevice } from "../../../core/types.js";
@@ -522,8 +523,8 @@ describe("existing-owner event table candidate", () => {
     expect(await router.readEventTableCandidate(ST)).toMatchObject({ outcome: "busy/not_admitted" });
     await next;
     const second = await setup({ sessionRefreshMs: 120_000 });
-    const now = Date.now;
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + 119_000);
+    const now = performance.now();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(now + 119_000);
     try {
       expect(await second.router.readEventTableCandidate(ST)).toMatchObject({ outcome: "busy/not_admitted" });
     } finally {

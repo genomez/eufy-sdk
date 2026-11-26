@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EufyDevice } from "../../../core/types.js";
 import { RtcCommandRouter } from "../command-router.js";
@@ -67,7 +68,7 @@ class Signaling extends EventEmitter {
 }
 
 /** Runs router and session ownership together while replacing only the network/peer boundary. */
-function setup() {
+function setup(retryAutoOpens = true) {
   const instances: Array<{ session: RtcSession; signaling: Signaling; peer: Peer }> = [];
   const onFrame = vi.fn();
   const onError = vi.fn();
@@ -82,8 +83,9 @@ function setup() {
     onFrame,
     onError,
     createSession: (options) => {
+      expect(instances.filter(({ peer }) => peer.close.mock.calls.length === 0).length).toBeLessThan(2);
       const peer = new Peer();
-      const signaling = new Signaling(peer, instances.length !== 1);
+      const signaling = new Signaling(peer, instances.length !== 1 && (instances.length !== 2 || retryAutoOpens));
       const session = new RtcSession({
         ...options,
         createSignaling: () => signaling as unknown as RtcSignalingClient,
@@ -113,6 +115,7 @@ describe("retained session after replacement signaling rejection", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
     vi.stubGlobal(
       "fetch",
       vi.fn(() => {
@@ -122,6 +125,7 @@ describe("retained session after replacement signaling rejection", () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -229,6 +233,33 @@ describe("retained session after replacement signaling rejection", () => {
     expect(s.instances).toHaveLength(3);
     expect(s.instances[2]!.peer.sendCommand).toHaveBeenCalledTimes(1);
     expect(original.peer.sendCommand).toHaveBeenCalledTimes(1);
+    s.router.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reconnects normally after a remote hangup of the original during a retry", async () => {
+    const s = setup(false);
+    await rejectCandidate(s, "deadline");
+    const original = s.instances[0]!;
+    await vi.advanceTimersByTimeAsync(1);
+    const retainedRead = s.router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(200);
+    await retainedRead;
+    await vi.advanceTimersByTimeAsync(29_799);
+    expect(s.instances).toHaveLength(3);
+    const retry = s.instances[2]!;
+    expect(retry.peer.close).not.toHaveBeenCalled();
+    original.signaling.hub({ action: 3, dataType: "hangup" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(original.session.closeOrigin).toBe("remote_hangup");
+    expect(retry.peer.close).toHaveBeenCalledTimes(1);
+    const nextRead = s.router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(nextRead).resolves.toMatchObject({ notificationCorrelation: "temporal-only" });
+    expect(s.instances).toHaveLength(4);
+    expect(s.instances[3]!.peer.sendCommand).toHaveBeenCalledTimes(1);
+    expect(s.router.getConnectionDiagnostics().active).toMatchObject([{ generation: 4, role: "current" }]);
+    expect(s.router.getSessionRefreshDiagnostics().lastOutcome).toBe("cancelled");
     s.router.close();
     expect(vi.getTimerCount()).toBe(0);
   });

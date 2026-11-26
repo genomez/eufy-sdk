@@ -8,6 +8,7 @@ import {
   gtoken,
 } from "../../../core/crypto.js";
 import { MemorySessionStore, type PersistedSession } from "../../../core/store.js";
+import type { Logger } from "../../../core/logger.js";
 import { EufyCloudErrorCode, LoginStatus, MegaHttpClient, SessionExpiredError } from "../mega-client.js";
 
 const HOST = "app-house-us-pr.eufy.com";
@@ -26,12 +27,18 @@ const saved = (): PersistedSession => ({
 type Reply = { status: number; data: { code: number; data?: unknown; msg?: string } };
 
 /** Actual client and crypto with only the physical HTTP boundary replaced by synthetic envelopes. */
-function fixture(initial: PersistedSession | null = saved()) {
+function fixture(initial: PersistedSession | null = saved(), logger?: Logger) {
   const store = new MemorySessionStore();
   if (initial) store.save(initial);
   const save = vi.spyOn(store, "save");
   const clear = vi.spyOn(store, "clear");
-  const client = new MegaHttpClient({ email: "synthetic@example.invalid", password: "", countryCode: "GB", store });
+  const client = new MegaHttpClient({
+    email: "synthetic@example.invalid",
+    password: "",
+    countryCode: "GB",
+    store,
+    logger,
+  });
   const internals = client as any;
   const keys = new Map<string, string>([["main", initial?.shareKey ?? ""]]);
   const calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
@@ -192,19 +199,18 @@ describe("accepted main-key persistence qualification", () => {
   });
 
   it("contains a throwing diagnostic sink and retries only persistence on the next normal call", async () => {
-    const f = fixture();
-    f.internals.sessionKey.createdAt -= 12 * 3600_000 + 1;
-    f.save.mockImplementationOnce(() => {
-      throw new Error("synthetic cache failure");
-    });
-    f.internals.logger = {
+    const f = fixture(saved(), {
       debug() {},
       info() {},
       error() {},
       warn() {
         throw new Error("synthetic warning failure");
       },
-    };
+    });
+    f.internals.sessionKey.createdAt -= 12 * 3600_000 + 1;
+    f.save.mockImplementationOnce(() => {
+      throw new Error("synthetic cache failure");
+    });
     await expect(f.client.postSigned(HOST, PATH)).resolves.toEqual({ devices: [] });
     expect(f.internals.auth_.authToken).toBe("synthetic-token");
     expect(f.internals.mainKeyPersistencePending).toBe(true);

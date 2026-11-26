@@ -1,5 +1,6 @@
 import { consumeRetiredInformationRead } from "../retired-information-read.js";
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EufyDevice } from "../../../core/types.js";
 import { RtcCommandRouter, type RtcIdentity } from "../command-router.js";
@@ -13,6 +14,7 @@ class Session extends EventEmitter {
   autoOpen = true;
   answer = true;
   ackOnly = false;
+  rejectionCode = 0;
   sends = 0;
   lastSegment = 0;
   constructor(readonly options: RtcSessionOptions) {
@@ -40,12 +42,10 @@ class Session extends EventEmitter {
     this.lastSegment = parsePortalHeader(packet)!.segment;
     if (this.answer) {
       const h = parsePortalHeader(packet)!;
-      this.emit(
-        "commandData",
-        Buffer.concat([buildPortalHeader(h.commandId, 4, h.channel, h.segment, 1), Buffer.alloc(4)]),
-        1,
-      );
-      if (this.ackOnly) return true;
+      const result = Buffer.alloc(4);
+      result.writeInt32LE(this.rejectionCode);
+      this.emit("commandData", Buffer.concat([buildPortalHeader(h.commandId, 4, h.channel, h.segment, 1), result]), 1);
+      if (this.ackOnly || this.rejectionCode) return true;
       const body = Buffer.from('{"params":[]}');
       this.emit("commandData", Buffer.concat([buildPortalHeader(1103, body.length, 0, 0, 0), body]), 3);
     }
@@ -55,7 +55,9 @@ class Session extends EventEmitter {
 function setup(
   options: {
     enabled?: boolean;
+    refreshMs?: number;
     idle?: number;
+    icePolicy?: "all" | "relay";
     identity?: () => RtcIdentity | undefined;
     configure?: (s: Session, index: number) => void;
   } = {},
@@ -67,7 +69,8 @@ function setup(
     shard: () => "us-pr",
     accountName: () => "synthetic",
     findDevice: () => ({ sn: SN, model: "T9000", stationSn: SN }) as EufyDevice,
-    sessionRefreshMs: options.enabled === false ? 0 : 270_000,
+    icePolicy: options.icePolicy,
+    sessionRefreshMs: options.enabled === false ? 0 : (options.refreshMs ?? 270_000),
     idleCloseMs: options.idle ?? 1_000_000,
     connectTimeoutMs: 12_000,
     onFrame,
@@ -107,18 +110,26 @@ function busySetup(outcomes: string[] = [], options: Parameters<typeof setup>[0]
     idle: 100_000_000,
     ...options,
     configure: (session, index) => {
-      if (index && outcomes[index - 1] !== "success") {
+      const outcome = outcomes[index - 1] ?? "busy";
+      if (outcome === "information_timeout") session.answer = false;
+      else if (outcome === "request_rejected") session.rejectionCode = 1351;
+      else if (outcome === "information_486") {
+        session.sendCommand = () => {
+          session.emit("error", new Error("RTC scall 486 after 0 retries"));
+          return true;
+        };
+      } else if (index && outcome !== "success") {
         session.connect = async () => {
-          const outcome = outcomes[index - 1] ?? "busy";
-          if (outcome === "timeout") return;
-          if (outcome === "busy-then-other") {
-            session.emit("error", new Error("synthetic peer failure"));
-          }
+          if (outcome === "connect_timeout") return;
+          if (outcome === "session_closed") return session.close();
           if (outcome === "emitted" || outcome === "busy-then-other") {
             session.emit("error", new Error("RTC scall 486 after 0 retries"));
+            if (outcome === "busy-then-other") session.emit("error", new Error("synthetic peer failure"));
             return;
           }
-          throw new Error(outcome === "other" ? "RTC scall 408 after 0 retries" : "RTC scall 486 after 0 retries");
+          throw new Error(
+            outcome === "signaling_408" ? "RTC scall 408 after 0 retries" : "RTC scall 486 after 0 retries",
+          );
         };
       }
       options.configure?.(session, index);
@@ -142,13 +153,17 @@ async function busyCooldownRead(state: ReturnType<typeof setup>, cooldown: numbe
   await tick();
 }
 
-describe("busy-only renewal cooldown", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
-  });
-  afterEach(() => vi.useRealTimers());
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
+describe("busy-only renewal cooldown", () => {
   it.each(["busy", "emitted"])("reopens an exhausted %s budget after 60 seconds and a fresh read", async (mode) => {
     const state = busySetup([mode, mode, "success"]);
     await open(state.router);
@@ -169,44 +184,69 @@ describe("busy-only renewal cooldown", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([
-    ["busy", "other"],
-    ["other", "busy"],
-    ["timeout", "busy"],
-    ["busy", "timeout"],
-    ["busy-then-other", "busy"],
-  ])("never reopens a mixed budget %s then %s", async (first, second) => {
-    const state = busySetup([first, second]);
-    await open(state.router);
-    await vi.advanceTimersByTimeAsync(270_000);
-    await finishBusyBudget(state);
-    for (let i = 0; i < 12; i++) {
-      await vi.advanceTimersByTimeAsync(30_000);
+  it.each(["busy", "emitted", "busy-then-other", "request_rejected", "information_486"])(
+    "uses the busy cooldown after %s follows a clean connection timeout",
+    async (mode) => {
+      const state = busySetup(["connect_timeout", mode, "success"]);
+      await open(state.router);
+      await vi.advanceTimersByTimeAsync(282_001);
       await state.router.refreshInformation(SN);
-    }
-    expect(state.sessions).toHaveLength(3);
-    expect(state.sessions[0]!.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(29_999);
+      const failure = state.router.getSessionRefreshDiagnostics().lastFailure!;
+      expect(failure.attemptOrdinal).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await state.router.refreshInformation(SN);
+      await busyCooldownRead(state, 60_000);
+      expect(state.sessions).toHaveLength(3);
+      expect(state.sessions[0]!.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.router.getSessionRefreshDiagnostics().lastAttempt).toMatchObject({
+        attemptOrdinal: 3,
+        startedAtMs: failure.finishedAtMs + 60_000,
+        outcome: "success",
+      });
+      state.router.close();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("does not fall back to a relay candidate immediately after an all-policy 486", async () => {
+    const state = busySetup(["busy", "success"], { icePolicy: "all" });
+    await open(state.router);
+    await vi.advanceTimersByTimeAsync(270_001);
+    expect(state.sessions).toHaveLength(2);
+    expect(state.router.getSessionRefreshDiagnostics().lastFailure?.failure).toBe("signaling_486");
+    await state.router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(29_998);
+    expect(state.sessions).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.router.getSessionRefreshDiagnostics().lastAttempt).toMatchObject({
+      attemptOrdinal: 2,
+      startedAtMs: 300_000,
+      outcome: "success",
+    });
     state.router.close();
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("doubles repeated busy cycles to 300 seconds and bounds one-time terminal history", async () => {
-    const state = busySetup();
+  it("doubles busy cooldowns within the retry window", async () => {
+    const state = busySetup([], { refreshMs: 30_000 });
     await open(state.router);
-    await vi.advanceTimersByTimeAsync(270_000);
-    for (let cycle = 0; cycle < 18; cycle++) {
+    await vi.advanceTimersByTimeAsync(30_000);
+    for (const cooldown of [60_000, 120_000, 240_000]) {
       await finishBusyBudget(state);
       const before = state.sessions.length;
-      await busyCooldownRead(state, Math.min(60_000 * 2 ** cycle, 300_000));
+      await busyCooldownRead(state, cooldown);
       expect(state.sessions).toHaveLength(before);
       await vi.advanceTimersByTimeAsync(1);
       expect(state.sessions).toHaveLength(before + 1);
     }
-    const evidence = state.router.getConnectionDiagnostics();
-    expect(evidence.terminal).toHaveLength(32);
-    expect(evidence.terminalEvicted).toBe(5);
-    expect(new Set(evidence.terminal.map((row) => row.generation)).size).toBe(32);
-    expect(state.router.getSessionRefreshDiagnostics().recent.at(-1)!.attemptOrdinal).toBe(37);
+    await vi.advanceTimersByTimeAsync(1);
+    await state.router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(state.router.getSessionRefreshDiagnostics().recent.map((row) => row.originalSessionAgeMs)).toEqual([
+      30_000, 60_000, 120_000, 150_000, 270_000, 300_000, 540_000,
+    ]);
     expect(state.sessions[0]!.closed).toBe(false);
     state.router.close();
     expect(vi.getTimerCount()).toBe(0);
@@ -325,14 +365,6 @@ describe("busy-only renewal cooldown", () => {
 });
 
 describe("bounded proactive RTC session replacement", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
   it.each([false, true])("marks only a retired timed-out read (other lease: %s)", async (held) => {
     const { router, sessions } = setup({ enabled: false });
     await open(router);
@@ -459,7 +491,7 @@ describe("bounded proactive RTC session replacement", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("retains the original after a silent candidate and performs no automatic write replay or repeated replacement", async () => {
+  it("retains the original after a silent candidate and needs a fresh read before retrying", async () => {
     const { router, sessions } = setup({
       configure: (s, index) => {
         if (index) s.answer = false;
@@ -541,7 +573,10 @@ describe("bounded proactive RTC session replacement", () => {
   it("defers preparation while a media lease is held and renews after release", async () => {
     const { router, sessions } = setup();
     const lease = await router.sessionFor(SN);
+    const original = Reflect.get(router, "sessions").get(SN);
+    expect(original.refreshDueMonotonicMs).toBe(270_000);
     await vi.advanceTimersByTimeAsync(300_000);
+    expect(original.refreshDueMonotonicMs).toBeUndefined();
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.closed).toBe(false);
     expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 0, deferred: 1 });
@@ -738,50 +773,59 @@ describe("bounded proactive RTC session replacement", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("exhausts the retry budget when a new lease also outlasts the second verified candidate", async () => {
-    const { router, sessions, lease } = await prepareLeaseBlockedReplacement({
-      configure: (session, index) => {
-        if (index === 2) session.autoOpen = false;
-      },
-    });
-    await vi.advanceTimersByTimeAsync(15_001);
-    lease.release();
-    await router.refreshInformation(SN);
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect(sessions).toHaveLength(3);
-    const secondLease = await router.sessionFor(SN);
-    sessions[2]!.open();
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(sessions.map((session) => session.closed)).toEqual([false, true, true]);
-    expect(
-      router.getSessionRefreshDiagnostics().recent.map((entry) => [entry.attemptOrdinal, entry.phase, entry.failure]),
-    ).toEqual([
-      [1, "idle", "replacement_timeout"],
-      [2, "idle", "replacement_timeout"],
-    ]);
-    secondLease.release();
-    for (let i = 0; i < 4; i++) {
-      await vi.advanceTimersByTimeAsync(30_000);
+  it.each(["lease timeout", "candidate closes during lease", "candidate disconnected at adoption"])(
+    "retries after a timeout followed by %s",
+    async (ending) => {
+      const { router, sessions } = setup({
+        configure: (session, index) => {
+          if (index === 1 || index === 2) session.autoOpen = false;
+        },
+      });
+      await open(router);
+      await vi.advanceTimersByTimeAsync(282_001);
       await router.refreshInformation(SN);
-    }
-    expect(sessions).toHaveLength(3);
-    expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 2, failures: 2, successes: 0 });
-    expect(sessions[0]!.closed).toBe(false);
-    router.close();
-    expect(vi.getTimerCount()).toBe(0);
-  });
+      await vi.advanceTimersByTimeAsync(17_999);
+      expect(sessions).toHaveLength(3);
+      const lease = await router.sessionFor(SN);
+      sessions[2]!.open();
+      await vi.advanceTimersByTimeAsync(5_000);
+      if (ending === "candidate closes during lease") sessions[2]!.close();
+      if (ending === "candidate disconnected at adoption") {
+        sessions[2]!.isConnected = false;
+        lease.release();
+        await tick();
+      } else await vi.advanceTimersByTimeAsync(10_000);
+      expect(sessions.map((session) => session.closed)).toEqual([false, true, true]);
+      expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
+        attemptOrdinal: 2,
+        informationVerified: true,
+        candidateConnected: ending === "lease timeout",
+        ...(ending === "candidate disconnected at adoption"
+          ? { phase: "adoption", failure: "superseded" }
+          : { phase: "idle", failure: "replacement_timeout" }),
+      });
+      lease.release();
+      await vi.advanceTimersByTimeAsync(1);
+      await router.refreshInformation(SN);
+      await vi.advanceTimersByTimeAsync(29_998);
+      expect(sessions).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sessions).toHaveLength(4);
+      expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 3, failures: 2, successes: 1 });
+      expect(sessions[0]!.closed).toBe(true);
+      router.close();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
-  it.each(["closed", "disconnected", "unknown error", "signaling error"])(
+  it.each(["unknown error", "signaling error"])(
     "does not grant an idle retry for a verified candidate that becomes %s",
     async (ending) => {
       const { router, sessions, lease } = await prepareLeaseBlockedReplacement();
-      if (ending === "closed") sessions[1]!.close();
-      else if (ending === "disconnected") sessions[1]!.isConnected = false;
-      else
-        sessions[1]!.emit(
-          "error",
-          new Error(ending === "signaling error" ? "RTC scall 486 after 0 retries" : "synthetic failure"),
-        );
+      sessions[1]!.emit(
+        "error",
+        new Error(ending === "signaling error" ? "RTC scall 486 after 0 retries" : "synthetic failure"),
+      );
       await vi.advanceTimersByTimeAsync(15_001);
       expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
         phase: "idle",
@@ -801,29 +845,31 @@ describe("bounded proactive RTC session replacement", () => {
     },
   );
 
-  it.each(["missing", "changed"])(
-    "does not adopt or retry a verified candidate after identity is %s",
-    async (change) => {
-      let identity: RtcIdentity | undefined = { authToken: "synthetic", userId: "synthetic-user" };
-      const { router, sessions, lease } = await prepareLeaseBlockedReplacement({ identity: () => identity });
-      identity = change === "missing" ? undefined : { authToken: "synthetic", userId: "other-synthetic-user" };
-      lease.release();
-      await tick();
-      expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
-        phase: "adoption",
-        failure: "superseded",
-        informationVerified: true,
-      });
-      identity = { authToken: "synthetic", userId: "synthetic-user" };
-      await vi.advanceTimersByTimeAsync(1);
-      await router.refreshInformation(SN);
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(sessions).toHaveLength(2);
-      expect(sessions.map((session) => session.closed)).toEqual([false, true]);
-      router.close();
-      expect(vi.getTimerCount()).toBe(0);
-    },
-  );
+  it.each([
+    ["missing", false],
+    ["changed", false],
+    ["changed", true],
+  ])("does not adopt or retry after identity is %s (candidate closed: %s)", async (change, closed) => {
+    let identity: RtcIdentity | undefined = { authToken: "synthetic", userId: "synthetic-user" };
+    const { router, sessions, lease } = await prepareLeaseBlockedReplacement({ identity: () => identity });
+    identity = change === "missing" ? undefined : { authToken: "synthetic", userId: "other-synthetic-user" };
+    if (closed) sessions[1]!.close();
+    lease.release();
+    await tick();
+    expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
+      phase: "adoption",
+      failure: "superseded",
+      informationVerified: true,
+    });
+    identity = { authToken: "synthetic", userId: "synthetic-user" };
+    await vi.advanceTimersByTimeAsync(1);
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sessions).toHaveLength(2);
+    expect(sessions.map((session) => session.closed)).toEqual([false, true]);
+    router.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it.each(["before timeout", "after timeout"])(
     "does not retry a lease-blocked owner tainted %s and retires it after release",
@@ -1004,6 +1050,34 @@ describe("bounded proactive RTC session replacement", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("does not retry after playback recovery cancels candidate information verification", async () => {
+    const { router, sessions } = setup({
+      configure: (session, index) => {
+        if (index === 1) session.answer = false;
+      },
+    });
+    await open(router);
+    await vi.advanceTimersByTimeAsync(270_000);
+    expect(sessions[1]!.sends).toBe(1);
+    Object.assign(sessions[0]!, { attachIngressGuard: vi.fn() });
+    const original = Reflect.get(router, "sessions").get(SN);
+    await expect(Reflect.get(router, "reconnectPlayback").call(router, SN, original)).resolves.toMatchObject({
+      reconnectOutcome: "failed",
+    });
+    await tick();
+    expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
+      phase: "information",
+      failure: "cancelled",
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sessions.map((session) => session.closed)).toEqual([false, true]);
+    expect(router.getSessionRefreshDiagnostics().attempts).toBe(1);
+    router.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("does not resurrect a primary that closes while the replacement is being prepared", async () => {
     const { router, sessions } = setup({
       configure: (s, index) => {
@@ -1026,7 +1100,10 @@ describe("bounded proactive RTC session replacement", () => {
   it("cancels proactive work when an unused primary reaches its idle timeout", async () => {
     const { router, sessions } = setup({ idle: 60_000 });
     await open(router);
+    const original = Reflect.get(router, "sessions").get(SN);
+    expect(original.refreshDueMonotonicMs).toBe(270_000);
     await vi.advanceTimersByTimeAsync(300_000);
+    expect(original.refreshDueMonotonicMs).toBeUndefined();
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.closed).toBe(true);
     expect(router.getSessionRefreshDiagnostics().attempts).toBe(0);
@@ -1034,7 +1111,7 @@ describe("bounded proactive RTC session replacement", () => {
     router.close();
   });
 
-  it("retries once after a fresh read and cooldown, then verifies the candidate before adoption", async () => {
+  it("retries a silent candidate at age 300 seconds after a fresh read, then verifies it before adoption", async () => {
     const { router, sessions } = setup({
       configure: (s, i) => {
         if (i === 1) s.autoOpen = false;
@@ -1043,7 +1120,7 @@ describe("bounded proactive RTC session replacement", () => {
     await open(router);
     await vi.advanceTimersByTimeAsync(282_001);
     await router.refreshInformation(SN);
-    await vi.advanceTimersByTimeAsync(29_998);
+    await vi.advanceTimersByTimeAsync(17_998);
     expect(sessions).toHaveLength(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(sessions).toHaveLength(3);
@@ -1053,7 +1130,35 @@ describe("bounded proactive RTC session replacement", () => {
     expect(sessions.map((s) => s.sends)).toEqual([1, 0, 1]);
     expect(sessions[2]!.options.maxCallRetries).toBe(0);
     expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 2, failures: 1, successes: 1 });
+    expect(router.getSessionRefreshDiagnostics().lastAttempt?.startedAtMs).toBe(300_000);
     expect(router.getSessionRefreshDiagnostics().lastFailure?.failure).toBe("connect_timeout");
+    router.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("waits at least fifteen seconds after sequential all and relay connection timeouts", async () => {
+    const { router, sessions } = setup({
+      icePolicy: "all",
+      configure: (s, i) => {
+        if (i === 1 || i === 2) s.autoOpen = false;
+      },
+    });
+    await open(router);
+    await vi.advanceTimersByTimeAsync(282_000);
+    expect(sessions.map((s) => s.options.peer?.icePolicy)).toEqual(["all", "all", "relay"]);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0], sessions[2]]);
+    await vi.advanceTimersByTimeAsync(12_001);
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(14_998);
+    expect(sessions).toHaveLength(3);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sessions).toHaveLength(4);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[3]]);
+    expect(router.getSessionRefreshDiagnostics().lastAttempt).toMatchObject({
+      startedAtMs: 309_000,
+      outcome: "success",
+    });
     router.close();
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -1123,7 +1228,7 @@ describe("bounded proactive RTC session replacement", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("exhausts a second connection attempt without closing a still-responsive old session", async () => {
+  it("caps proactive attempts at nine before cutoff and keeps the original readable", async () => {
     const { router, sessions } = setup({
       configure: (s, i) => {
         if (i) s.autoOpen = false;
@@ -1131,29 +1236,102 @@ describe("bounded proactive RTC session replacement", () => {
     });
     await open(router);
     await vi.advanceTimersByTimeAsync(282_001);
-    await router.refreshInformation(SN);
-    await vi.advanceTimersByTimeAsync(41_999);
-    expect(sessions).toHaveLength(3);
-    expect(sessions[1]!.closed).toBe(true);
-    expect(sessions[2]!.closed).toBe(true);
-    for (let i = 0; i < 20; i++) {
-      await vi.advanceTimersByTimeAsync(30_000);
+    for (let attempt = 1; attempt <= 9; attempt++) {
+      expect(sessions).toHaveLength(attempt + 1);
+      expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0]]);
       await router.refreshInformation(SN);
+      await vi.advanceTimersByTimeAsync(30_000);
     }
-    expect(sessions).toHaveLength(3);
+    expect(Date.now()).toBe(552_001);
+    expect(sessions).toHaveLength(10);
+    await router.refreshInformation(SN);
     expect(sessions[0]!.closed).toBe(false);
-    expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 2, failures: 2, successes: 0 });
+    expect(sessions[0]!.sends).toBe(10);
+    expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 9, failures: 9, successes: 0 });
     expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
-      attemptOrdinal: 2,
-      retryProofStartedAtMs: 282_001,
-      retryProofFinishedAtMs: 282_001,
+      attemptOrdinal: 9,
+      originalSessionAgeMs: 510_000,
+      retryProofStartedAtMs: 492_001,
+      retryProofFinishedAtMs: 492_001,
     });
-    expect(router.getReadDiagnostics().recent.some((entry) => entry.startedAtMs === 282_001)).toBe(false);
-    expect(router.getSessionRefreshDiagnostics().recent.map((entry) => entry.attemptOrdinal)).toEqual([1, 2]);
-
     router.close();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it.each(["due at cutoff", "lease held past cutoff"])("does not start a retry when %s", async (scenario) => {
+    const { router, sessions } = setup({
+      refreshMs: scenario === "due at cutoff" ? 530_000 : 510_000,
+      configure: (s, i) => {
+        if (i) s.autoOpen = false;
+      },
+    });
+    await open(router);
+    await vi.advanceTimersByTimeAsync(scenario === "due at cutoff" ? 542_001 : 522_001);
+    await router.refreshInformation(SN);
+    const lease = scenario === "lease held past cutoff" ? await router.sessionFor(SN) : undefined;
+    await vi.advanceTimersByTimeAsync(560_000 - Date.now());
+    expect(sessions).toHaveLength(2);
+    if (lease) {
+      expect(router.getSessionRefreshDiagnostics().deferred).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      lease.release();
+    }
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sessions).toHaveLength(2);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0]]);
+    expect(router.getSessionRefreshDiagnostics()).toMatchObject({ attempts: 1, failures: 1 });
+    router.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [-90_000, 520_000, true],
+    [90_000, 520_000, true],
+    [-90_000, 530_000, false],
+    [90_000, 530_000, false],
+  ])("uses elapsed time for retry and cutoff after a %s ms wall-clock step", async (wallStep, refreshMs, retries) => {
+    const { router, sessions } = busySetup(["connect_timeout", "success"], { refreshMs });
+    await open(router);
+    await vi.advanceTimersByTimeAsync(refreshMs + 12_001);
+    vi.setSystemTime(Date.now() + wallStep);
+    vi.mocked(performance.now).mockImplementation(() => Date.now() - wallStep);
+    expect(Date.now() - performance.now()).toBe(wallStep);
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(17_998);
+    expect(sessions).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(performance.now()).toBe(refreshMs + 30_000);
+    expect(sessions).toHaveLength(retries ? 3 : 2);
+    expect(router.getSessionRefreshDiagnostics().successes).toBe(retries ? 1 : 0);
+    expect(router.getSessionRefreshDiagnostics().lastSessionAgeMs).toBe(refreshMs + (retries ? 30_000 : 0));
+    router.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["signaling_408", "session_closed", "connect_timeout", "information_timeout"])(
+    "keeps retrying after a second-attempt %s",
+    async (failure) => {
+      const { router, sessions } = busySetup(["connect_timeout", failure, "success"]);
+      await open(router);
+      await vi.advanceTimersByTimeAsync(282_001);
+      await router.refreshInformation(SN);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({ attemptOrdinal: 2, failure });
+      expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0]]);
+      await router.refreshInformation(SN);
+      await vi.advanceTimersByTimeAsync(17_998);
+      expect(sessions).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(router.getSessionRefreshDiagnostics().lastAttempt).toMatchObject({
+        attemptOrdinal: 3,
+        startedAtMs: 330_000,
+        outcome: "success",
+      });
+      router.close();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it("bounds completed renewal history without changing renewal scheduling", async () => {
     const { router, sessions } = setup();
@@ -1246,7 +1424,7 @@ describe("bounded proactive RTC session replacement", () => {
     await open(router);
     await vi.advanceTimersByTimeAsync(282_001);
     await router.refreshInformation(SN);
-    await vi.advanceTimersByTimeAsync(29_999);
+    await vi.advanceTimersByTimeAsync(17_999);
     expect(sessions).toHaveLength(3);
     sessions[0]!.close();
     const lease = await router.sessionFor(SN);
@@ -1261,21 +1439,54 @@ describe("bounded proactive RTC session replacement", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("does not retry an unknown connection error even after a healthy retained read", async () => {
+  it("retries successive opaque failures and clean timeouts until verified adoption", async () => {
     const { router, sessions } = setup({
       configure: (s, i) => {
-        if (i)
+        if (i === 2) s.autoOpen = false;
+        if (i === 1 || i === 3)
           s.connect = async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, 10_000));
             throw new Error("synthetic unknown failure");
           };
       },
     });
     await open(router);
-    await vi.advanceTimersByTimeAsync(270_001);
+    await vi.advanceTimersByTimeAsync(280_001);
+    expect(router.getSessionRefreshDiagnostics().lastFailure).toMatchObject({
+      phase: "connect",
+      failure: "other",
+      candidateConnected: false,
+    });
     await router.refreshInformation(SN);
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(19_998);
     expect(sessions).toHaveLength(2);
-    expect(sessions[0]!.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sessions).toHaveLength(3);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0], sessions[2]]);
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sessions).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await router.refreshInformation(SN);
+    await tick();
+    expect(sessions).toHaveLength(4);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[0], sessions[3]]);
+    await vi.advanceTimersByTimeAsync(10_001);
+    await router.refreshInformation(SN);
+    await vi.advanceTimersByTimeAsync(19_998);
+    expect(sessions).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sessions).toHaveLength(5);
+    expect(sessions.filter((s) => !s.closed)).toEqual([sessions[4]]);
+    expect(sessions.map((s) => s.sends)).toEqual([4, 0, 0, 0, 1]);
+    const diagnostics = router.getSessionRefreshDiagnostics();
+    expect(diagnostics).toMatchObject({ attempts: 4, failures: 3, successes: 1 });
+    expect(diagnostics.recent.map((row) => [row.attemptOrdinal, row.originalSessionAgeMs, row.failure])).toEqual([
+      [1, 270_000, "other"],
+      [2, 300_000, "connect_timeout"],
+      [3, 330_001, "other"],
+      [4, 360_001, null],
+    ]);
     router.close();
     expect(vi.getTimerCount()).toBe(0);
   });

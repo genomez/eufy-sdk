@@ -15,12 +15,30 @@ export type { IceEstablishmentDiagnostics, EstablishmentDeadline } from "./ice-d
 export * from "./command-router.js";
 export * from "./live.js";
 export type {
+  RtcConnectFailureCategory,
+  RtcConnectStage,
   RtcConnectionDiagnostics,
   RtcConnectionRow,
   RtcConnectionStage,
   RtcConnectionStageEvent,
   RtcConnectionStageEvidence,
 } from "./connection-diagnostics.js";
+
+export type {
+  RtcOwnerSessionEnd,
+  RtcOwnerSessionEndCause,
+  RtcOwnerSessionEndDiagnostics,
+} from "./renewal-diagnostics.js";
+
+export type {
+  RtcHangupSendOutcome,
+  RtcNetworkCauseCode,
+  RtcRemoteHangupEvidence,
+  RtcSignBoundaryEvidence,
+  RtcSignErrorClass,
+  RtcSignalingBoundaryEvidence,
+  RtcWebSocketBoundaryEvidence,
+} from "./signaling-boundary-diagnostics.js";
 
 export { CATALOG_QUERY_COUNT_MAX } from "./event-table-candidate.js";
 export type { EventTableReceipt } from "./event-table-candidate.js";

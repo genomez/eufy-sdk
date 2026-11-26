@@ -1,8 +1,13 @@
+import type { OfferWaitEvidence } from "./connection-deadline.js";
+import type { RtcConnectStage } from "./connection-diagnostics.js";
 import type { IcePolicy } from "./peer.js";
 import { iceCandidateType } from "./scall-sdp.js";
 
 export type IceCandidateKind = "host" | "srflx" | "prflx" | "relay" | "unknown";
-export type EstablishmentDeadline = "connection" | "signaling_auth" | "turn_grant" | "local_answer" | "replacement";
+type BasicDeadline = "connection" | "signaling_auth" | "turn_grant" | "local_answer" | "replacement";
+export type EstablishmentDeadline = BasicDeadline | "offer";
+type DeadlineEvidence = { kind: BasicDeadline; atMs: number } | ({ kind: "offer"; atMs: number } & OfferWaitEvidence);
+
 export interface IceEstablishmentDiagnostics {
   policy: IcePolicy;
   grantOfferOrder: "grant_first" | "offer_first" | "grant_only" | "offer_only" | "neither";
@@ -20,7 +25,7 @@ export interface IceEstablishmentDiagnostics {
     iceConnectedAtMs: number | null;
     connectionConnectedAtMs: number | null;
   };
-  deadlines: Array<{ kind: EstablishmentDeadline; atMs: number }>;
+  deadlines: DeadlineEvidence[];
   evicted: number;
 }
 
@@ -28,6 +33,11 @@ export interface IceEstablishmentDiagnostics {
 export class IceEstablishmentRecorder {
   private readonly start = performance.now();
   private first: "grant" | "offer" | null = null;
+  private channelOpen = false;
+  private peerConnected = false;
+  private iceConnected = false;
+  private iceChecking = false;
+  private iceFailed = false;
   private readonly evidence: IceEstablishmentDiagnostics;
 
   constructor(policy: IcePolicy) {
@@ -80,11 +90,39 @@ export class IceEstablishmentRecorder {
     if (pair.remote) this.evidence.selectedPair.remote = this.kind(pair.remote);
   }
 
+  /** The most advanced native milestone observed in the current call attempt. */
+  get connectStage(): RtcConnectStage {
+    if (this.channelOpen) return "channel_open";
+    if (this.peerConnected) return "peer_connected";
+    if (this.iceConnected) return "ice_connected";
+    if (this.iceChecking) return "ice_checking";
+    return "unknown";
+  }
+
+  get hasIceFailed(): boolean {
+    return this.iceFailed;
+  }
+
+  commandChannelOpened(): void {
+    this.channelOpen = true;
+  }
+
+  resetConnectProgress(): void {
+    this.channelOpen = this.peerConnected = this.iceConnected = this.iceChecking = this.iceFailed = false;
+  }
+
   transition(layer: "ice" | "connection", state: string): void {
     if (
       !["new", "checking", "connecting", "connected", "completed", "disconnected", "failed", "closed"].includes(state)
     )
       return;
+    if (layer === "ice") {
+      this.iceChecking ||= state === "checking";
+      this.iceConnected ||= state === "connected" || state === "completed";
+      this.iceFailed = state === "failed";
+    } else {
+      this.peerConnected ||= state === "connected";
+    }
     const atMs = this.elapsed();
     this.append(this.evidence.transitions, { layer, state, atMs });
     if (layer === "connection")
@@ -94,8 +132,12 @@ export class IceEstablishmentRecorder {
     if (layer === "connection" && state === "connected") this.evidence.dtls.connectionConnectedAtMs ??= atMs;
   }
 
-  deadline(kind: EstablishmentDeadline): void {
+  deadline(kind: BasicDeadline): void {
     this.append(this.evidence.deadlines, { kind, atMs: this.elapsed() });
+  }
+
+  offerDeadline(evidence: OfferWaitEvidence): void {
+    this.append(this.evidence.deadlines, { kind: "offer", atMs: this.elapsed(), ...evidence });
   }
 
   snapshot(): IceEstablishmentDiagnostics {

@@ -1,4 +1,5 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-17. */
+import { OfferWaitTimeout } from "./connection-deadline.js";
 import { performance } from "node:perf_hooks";
 import { StationWorkError } from "./station-work-scheduler.js";
 import { copyRtcTransportDiagnostics, type RtcTransportDiagnostics } from "./transport-diagnostics.js";
@@ -538,6 +539,7 @@ export function commandOutcome(error: unknown): CommandOutcome {
   if (message.startsWith("RTC session closed")) return "closed";
   if (/^rtc: .+ command channel not open, cmd \d+ not sent$/.test(message)) return "not_sent";
   if (/^rtc: .+ session closed (before command send|while waiting for cmd \d+ ACK)$/.test(message)) return "closed";
+  if (error instanceof OfferWaitTimeout) return "connect_timeout";
   if (/^rtc: .+ did not come up within \d+ms$/.test(message)) return "connect_timeout";
   return "other";
 }

@@ -7,7 +7,9 @@ exposes its observed evidence through `RtcPeer.getIceDiagnostics()`.
 
 Evidence includes the actual policy, first grant/offer order and elapsed times, TURN configuration
 at each native initialization, local/remote candidate occurrence counts by type, selected pair types,
-ICE/connection transitions, and fired authentication, TURN-grant, local-answer, connection or replacement deadlines.
+ICE/connection transitions, and fired authentication, TURN-grant, remote-offer, local-answer,
+connection or replacement deadlines. An `offer` deadline records the configured `waitMs` and
+whether the session received any non-empty remote trickle candidates on that call before expiry.
 Times are monotonic milliseconds since session construction. Occurrence counts include rejected types
 and duplicates across SDP and trickle; they are not unique candidates or proof of successful checks.
 Arrays retain 32 entries each and count evictions. Snapshots are detached and retain no addresses,
@@ -40,6 +42,11 @@ are included here.
   commands and legacy callers retain the same owner. The failed transport is disposed without
   aborting that queue. The relay failure or router reset closes it normally. New commands join the
   same relay session, with cancellation, supersession and original command budgets still enforced.
+- A grant arms a separate SDP offer deadline for current and candidate sessions. Set
+  `rtc.offerWaitMs` to adjust the default 3000 ms or to `0` to disable it. An offer already received,
+  or one received before the timer fires, satisfies the deadline even if peer setup is still pending.
+  Expiry uses the regular hangup and close path, records `offer_timeout` in connection and renewal
+  failure evidence, and lets the existing retry policy decide when to open a fresh session.
 - Each connection keeps the existing default 12-second deadline. Two attempts therefore take at most
   24 seconds by default. A non-relay replacement has a 30-second total window for both attempts,
   information verification and adoption; relay-only renewal retains its 15-second window. Playback

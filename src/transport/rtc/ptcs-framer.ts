@@ -480,7 +480,9 @@ export class PtcsReassembler {
 
   /** Detached counters and current retained payload gauges; no expiry is performed. */
   getDiagnostics(): FramingDiagnostics {
-    return { ...this.counters, pendingFrames: this.partials.size, bufferedBytes: this.retainedBytes };
+    let pendingFragments = 0;
+    for (const partial of this.partials.values()) pendingFragments += partial.chunks.size;
+    return { ...this.counters, pendingFrames: this.partials.size, pendingFragments, bufferedBytes: this.retainedBytes };
   }
 
   private count(counter: keyof PtcsReassembler["counters"]): void {
@@ -596,6 +598,7 @@ export class PtcsFramer implements PortalFramer {
       decompression: snapshot?.decompression ?? 0,
       expiry: snapshot?.expiry ?? 0,
       pendingFrames: this.reassembler?.pending ?? 0,
+      pendingFragments: snapshot?.pendingFragments ?? 0,
       bufferedBytes: this.reassembler?.bufferedBytes ?? 0,
     });
   }

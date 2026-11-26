@@ -27,6 +27,33 @@ const ctx: CommandContext = {
 };
 
 describe("setter admission after device routing", () => {
+  it.each([
+    ["T8217", "T9000", true],
+    ["T8214", "T9000", false],
+    ["T8214", "T9000A", true],
+  ] as const)(
+    "keeps %s spotlight read-only on %s with known channel %s",
+    (model, stationModel, channelIsUnambiguous) => {
+      const context = { ...ctx, model, stationModel, channelIsUnambiguous, deviceType: 94 };
+      const { acts } = bind<LightActions>("light", context, { read: () => ({ value: false }) });
+      expect(acts.isOn).toBe(false);
+      expect(acts.set).toBeUndefined();
+      expect(acts.on).toBeUndefined();
+      expect(acts.off).toBeUndefined();
+      expect(mergeProperties(["light"], context).find((p) => p.name === "light")?.writable).toBe(false);
+      expect(buildCommand("light", true, context)).toBeUndefined();
+      expect(rtcCommandRoutable({ kind: "set-param", param: 1400, value: 1, form: "int-string", channel: 2 })).toBe(
+        false,
+      );
+    },
+  );
+
+  it("requires a reported 1400 before offering the T8214 spotlight write", () => {
+    const context = { ...ctx, model: "T8214", deviceType: 94, channelIsUnambiguous: true, paramIds: new Set([1401]) };
+    expect(buildCommand("light", true, context)).toBeUndefined();
+    expect(bind<LightActions>("light", context).acts.set).toBeUndefined();
+  });
+
   it("keeps carryable scalars and removes a privacy burst setter", () => {
     const { acts } = bind<CameraActions>("camera", ctx);
     expect(acts.setImageFlipped).toBeTypeOf("function");
@@ -213,6 +240,8 @@ it.each([false, true])(
       const { context } = facadeContext(stationTarget);
       for (const [layout, params] of Object.entries(T9000_VERIFIED_CONTROL_LAYOUTS)) {
         for (const param of params) {
+          // The int-string write has a separate attached-doorbell topology test.
+          if (layout === "int-string") continue;
           const command: Command =
             layout === "direct-binary"
               ? { kind: "set-param", param, value: 1, form: "direct-binary", channel: context.channel }

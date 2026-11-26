@@ -204,7 +204,7 @@ describe("RTC state through the facade", () => {
     vi.spyOn(internals.rtc, "informationResultCurrent").mockReturnValue(true);
     const refresh = vi.spyOn(internals.rtc, "refreshInformation").mockImplementation(async () => {
       internals.rtc.deps.onFrame(HUB, report);
-      return { frame: report, notificationCorrelation: "temporal-only" };
+      return { frame: report, notificationCorrelation: "temporal-only", acquisitionId: 42 };
     });
     const signal = new AbortController().signal;
     await expect(eufy.refreshDeviceState(SENSOR, { signal, timeoutMs: 1234 })).resolves.toEqual({
@@ -212,7 +212,12 @@ describe("RTC state through the facade", () => {
       devicesUpdated: 1,
       parametersUpdated: 1,
     });
-    expect(refresh).toHaveBeenCalledExactlyOnceWith(HUB, { signal, timeoutMs: 1234 });
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(HUB, { signal, timeoutMs: 1234, source: "explicit" });
+    expect(eufy.getStateRefreshDiagnostics().operations.at(-1)).toMatchObject({
+      acquisitionId: 42,
+      parameters: 1,
+      outcome: "success",
+    });
     expect(apply).toHaveBeenCalledTimes(1);
     await eufy.disconnect();
   });

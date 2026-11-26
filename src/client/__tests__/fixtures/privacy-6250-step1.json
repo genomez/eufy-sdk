@@ -1,0 +1,50 @@
+[
+  {
+    "commandId": 1351,
+    "channel": 255,
+    "isResponse": 0,
+    "receivedAtMs": 1795491566712,
+    "data": {
+      "cmd": 1103,
+      "db_bypass_str": [
+        {
+          "channel": 13,
+          "param_type": 6250,
+          "param_value": "MQ==",
+          "update_time": 1795472173
+        },
+        {
+          "channel": 14,
+          "param_type": 6250,
+          "param_value": "MQ==",
+          "update_time": 1795491566
+        }
+      ],
+      "params": []
+    }
+  },
+  {
+    "commandId": 1351,
+    "channel": 255,
+    "isResponse": 0,
+    "receivedAtMs": 1795491621178,
+    "data": {
+      "cmd": 1103,
+      "db_bypass_str": [
+        {
+          "channel": 13,
+          "param_type": 6250,
+          "param_value": "MQ==",
+          "update_time": 1795472173
+        },
+        {
+          "channel": 14,
+          "param_type": 6250,
+          "param_value": "MA==",
+          "update_time": 1795491621
+        }
+      ],
+      "params": []
+    }
+  }
+]

@@ -40,6 +40,8 @@ export interface FramingDiagnostics {
   /** Incomplete frames dropped at the idle or absolute deadline. */
   expiry: number;
   pendingFrames: number;
+  /** Fragments in incomplete assemblies, with the final count retained at teardown. */
+  pendingFragments?: number;
   bufferedBytes: number;
 }
 
@@ -61,6 +63,7 @@ export function copyFramingDiagnostics(snapshot: FramingDiagnostics): FramingDia
     decompression: framingCount(snapshot.decompression),
     expiry: framingCount(snapshot.expiry),
     pendingFrames: framingCount(snapshot.pendingFrames),
+    ...(snapshot.pendingFragments === undefined ? {} : { pendingFragments: framingCount(snapshot.pendingFragments) }),
     bufferedBytes: framingCount(snapshot.bufferedBytes),
   };
 }

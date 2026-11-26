@@ -18,9 +18,11 @@
  */
 
 import { EventEmitter } from "node:events";
+import { OfferWaitTimeout } from "./connection-deadline.js";
 import { IceEstablishmentRecorder } from "./ice-diagnostics.js";
 import {
   ConnectionStageRecorder,
+  type RtcConnectFailureCategory,
   type RtcConnectionStage,
   type RtcConnectionStageEvidence,
   type RtcConnectionStageEvent,
@@ -30,8 +32,9 @@ import { RtcPeer, type RtcPeerOptions, type TurnConfig } from "./peer.js";
 import { PortalLinkType } from "./portal-packet.js";
 import type { RtcIngressGuard } from "./playback-ingress.js";
 import { scallJsonToSdp, toWireCandidate } from "./scall-sdp.js";
-import { RtcSignalingClient, type RtcInnerMessage, type RtcSignalingOptions } from "./signaling.js";
+import { RtcSignError, RtcSignalingClient, type RtcInnerMessage, type RtcSignalingOptions } from "./signaling.js";
 import { copyRtcTransportDiagnostics, type RtcTransportDiagnostics } from "./transport-diagnostics.js";
+import type { RtcRemoteHangupEvidence } from "./signaling-boundary-diagnostics.js";
 
 /** First local entry point into session closure, without remote content. */
 export type RtcSessionCloseOrigin =
@@ -41,7 +44,8 @@ export type RtcSessionCloseOrigin =
   | "command_channel_closed"
   | "peer_failed"
   | "peer_closed"
-  | "grant_timeout";
+  | "grant_timeout"
+  | "offer_timeout";
 
 export interface RtcSessionOptions extends RtcSignalingOptions {
   /** 0 = the hub itself; a camera channel for per-camera calls. */
@@ -51,6 +55,8 @@ export interface RtcSessionOptions extends RtcSignalingOptions {
   createSignaling?: (opts: RtcSignalingOptions) => RtcSignalingClient;
   createPeer?: (opts: RtcPeerOptions) => RtcPeer;
   authTimeoutMs?: number;
+  /** Time after a call grant to receive the remote SDP offer. Default 3000 ms; 0 disables. */
+  offerWaitMs?: number;
   /** How many `486`/`408` retries before giving up. */
   maxCallRetries?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -68,6 +74,17 @@ export interface RtcSessionEvents {
   /** The hub echoed the portal keepalive on the command channel. */
   keepaliveEcho: [];
 }
+
+const CONNECT_CLOSE_CAUSES: Record<RtcSessionCloseOrigin, RtcConnectFailureCategory> = {
+  local: "local_abort",
+  signaling_closed: "signaling_closed",
+  remote_hangup: "remote_closed",
+  command_channel_closed: "channel_error",
+  peer_failed: "peer_failed",
+  peer_closed: "peer_closed",
+  grant_timeout: "grant_timeout",
+  offer_timeout: "offer_timeout",
+};
 
 const MEDIA_LINK_TYPES: ReadonlySet<number> = new Set([
   PortalLinkType.LIVE,
@@ -87,6 +104,11 @@ interface InfoPayload {
   sdp?: string;
 }
 
+function remoteOffer(payload: InfoPayload): string | undefined {
+  const sdp = payload.value ?? payload.sdp;
+  if (typeof sdp === "string" && sdp && (payload.format === "SDP" || payload.sdp)) return sdp;
+}
+
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export class RtcSession extends EventEmitter<RtcSessionEvents> {
@@ -98,6 +120,10 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
   private readonly establishment: IceEstablishmentRecorder;
   private pendingOffer?: InfoPayload;
   private grantTimer?: ReturnType<typeof setTimeout>;
+  private offerTimer?: ReturnType<typeof setTimeout>;
+  private readonly offerWaitMs: number;
+  private remoteOfferReceived = false;
+  private remoteCandidatesReceived = false;
   private readonly signaling: RtcSignalingClient;
   /** Selected ICE types only, when the native peer exposes a selected pair. */
   getSelectedIceCandidateTypes() {
@@ -109,6 +135,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
   private readonly sleep: (ms: number) => Promise<void>;
   private turn?: TurnConfig;
   private authOk = false;
+  private authRejected = false;
   private connected = false;
   private closed = false;
   private closure: RtcSessionCloseOrigin | null = null;
@@ -121,12 +148,16 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
   constructor(private readonly opts: RtcSessionOptions) {
     super();
     this.channelId = opts.channelId ?? 0;
+    const wait = opts.offerWaitMs ?? 0;
+    this.offerWaitMs = Number.isInteger(wait) && wait >= 0 && wait <= 2_147_483_647 ? wait : 0;
     this.logger = opts.logger ?? noopLogger;
     this.sleep = opts.sleep ?? defaultSleep;
     this.signaling = (opts.createSignaling ?? ((o) => new RtcSignalingClient(o)))(opts);
     this.peer = (opts.createPeer ?? ((o) => new RtcPeer(o)))({ logger: this.logger, ...opts.peer });
     this.establishment = new IceEstablishmentRecorder(opts.peer?.icePolicy ?? "host-only");
     this.connectionEvidence.establishment = this.establishment;
+    if (this.signaling instanceof RtcSignalingClient)
+      this.connectionEvidence.signaling = this.signaling.boundaryDiagnostics;
     this.peer.attachEstablishmentEvidence?.(this.establishment);
 
     this.signaling.on("message", (inner) => {
@@ -135,9 +166,21 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
         this.note("signaling_auth", "succeeded");
         this.authOk = true;
       }
-      if (inner.action === 1 && inner.code !== undefined && inner.code !== 200) this.note("signaling_auth", "failed");
+      if (inner.action === 1 && inner.code !== undefined && inner.code !== 200) {
+        this.authRejected = true;
+        this.note("signaling_auth", "failed");
+      }
+      let remoteHangup: RtcRemoteHangupEvidence | null = null;
+      if (inner.dataType === "hangup") {
+        try {
+          const signMatches = this.signaling.matchesSessionSign?.(inner.sessionId) ?? null;
+          remoteHangup = this.connectionEvidence.readRemoteHangup(inner, this.channelId, signMatches);
+          this.connectionEvidence.remoteHangup ??= remoteHangup;
+        } catch {}
+      }
+      const payload = this.readSignalingPayload(inner);
       this.chain = this.chain
-        .then(() => this.onSignaling(inner))
+        .then(() => this.onSignaling(inner.dataType, payload, remoteHangup))
         .catch((e: unknown) => {
           if (this.closed) return;
           this.emit("error", e instanceof Error ? e : new Error(String(e)));
@@ -148,7 +191,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     });
     this.signaling.on("error", (e) => {
       if (!this.closed) {
-        this.note("signaling", "failed");
+        this.note("signaling", "failed", "signaling_error");
         this.emit("error", e);
       }
     });
@@ -170,6 +213,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       if (this.connected || this.closed) return;
       this.note("command_channel", "observed");
       this.connected = true;
+      this.clearOfferDeadline();
       this.logger.debug(`[rtc] command channel open`);
       this.emit("connected");
     });
@@ -187,7 +231,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     });
     this.peer.on("error", (e) => {
       if (!this.closed) {
-        this.note("peer", "failed");
+        this.note("peer", "failed", "channel_error");
         this.emit("error", e);
       }
     });
@@ -203,6 +247,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
 
   /** @internal Share finite storage without adding operational callbacks or events. */
   attachConnectionEvidence(recorder: ConnectionStageRecorder): void {
+    recorder.signaling = this.connectionEvidence.signaling;
     this.connectionEvidence = recorder;
     recorder.establishment = this.establishment;
   }
@@ -213,8 +258,13 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
   }
 
   /** Recording failures cannot propagate into session execution. */
-  private note(stage: RtcConnectionStage, status: RtcConnectionStageEvent["status"]): void {
+  private note(
+    stage: RtcConnectionStage,
+    status: RtcConnectionStageEvent["status"],
+    category?: RtcConnectFailureCategory,
+  ): void {
     try {
+      if (category) this.connectionEvidence.failureCategory = category;
       this.connectionEvidence.record(stage, status);
     } catch {}
   }
@@ -244,7 +294,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       await this.signaling.fetchSign();
       this.note("sign", "succeeded");
     } catch (error) {
-      this.note("sign", "failed");
+      this.note("sign", "failed", error instanceof RtcSignError ? "signaling_rejected" : "signaling_error");
       throw error;
     }
     this.assertOpen();
@@ -253,7 +303,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       await this.signaling.connect();
       this.note("signaling_transport", "succeeded");
     } catch (error) {
-      this.note("signaling_transport", "failed");
+      this.note("signaling_transport", "failed", this.observedSocketError() ? "socket_error" : "signaling_error");
       throw error;
     }
     if (this.closed) this.signaling.close();
@@ -262,7 +312,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     try {
       await this.waitForAuth();
     } catch (error) {
-      this.note("signaling_auth", "failed");
+      this.note("signaling_auth", "failed", this.authRejected ? "signaling_rejected" : "signaling_error");
       throw error;
     }
     this.assertOpen();
@@ -272,7 +322,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       this.signaling.sendCall(this.channelId);
       this.note("call", "succeeded");
     } catch (error) {
-      this.note("call", "failed");
+      this.note("call", "failed", "signaling_error");
       throw error;
     }
   }
@@ -296,17 +346,40 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     this.closeWithOrigin("local");
   }
 
+  /** Socket evidence is optional for injected signaling adapters. */
+  private observedSocketError(): boolean {
+    try {
+      return this.signaling.hadSocketError === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Records the first close origin while preserving idempotent resource disposal. */
-  private closeWithOrigin(origin: RtcSessionCloseOrigin): void {
+  private closeWithOrigin(origin: RtcSessionCloseOrigin, error?: OfferWaitTimeout): void {
     if (this.closed) return;
     const failure = this.peerInitFailure;
     this.closure = failure ? "peer_failed" : origin;
     this.closed = true;
+    try {
+      this.connectionEvidence.failureCategory = failure ? "peer_setup_error" : CONNECT_CLOSE_CAUSES[origin];
+      if (!failure && origin === "signaling_closed" && this.observedSocketError())
+        this.connectionEvidence.failureCategory = "socket_error";
+      if (!failure && origin === "peer_failed" && this.peer.hasFailedIce?.() === true)
+        this.connectionEvidence.failureCategory = "ice_failed";
+    } catch {}
     this.clearGrantDeadline();
+    this.clearOfferDeadline();
     this.pendingOffer = undefined;
     this.connected = false;
     try {
-      if (this.signaling.isOpen) this.signaling.sendHangup(this.channelId);
+      if (this.signaling.isOpen) {
+        this.connectionEvidence.hangup = "send_failed";
+        this.signaling.sendHangup(this.channelId);
+        this.connectionEvidence.hangup = "send_queued";
+      } else {
+        this.connectionEvidence.hangup = "not_open";
+      }
     } catch {
       /* the socket may already be gone */
     }
@@ -316,7 +389,8 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       try {
         this.peer.close();
       } finally {
-        if (failure) this.emit("close", failure);
+        const reason = failure ?? error;
+        if (reason) this.emit("close", reason);
         else this.emit("close");
       }
     }
@@ -331,7 +405,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     if (this.grantTimer) return;
     this.grantTimer = setTimeout(() => {
       this.establishment.deadline("turn_grant");
-      this.note("grant", "failed");
+      this.note("grant", "failed", "grant_timeout");
       try {
         this.emit("error", new Error("RTC TURN grant timeout"));
       } finally {
@@ -344,6 +418,50 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
   private clearGrantDeadline(): void {
     clearTimeout(this.grantTimer);
     this.grantTimer = undefined;
+  }
+
+  private clearOfferDeadline(): void {
+    clearTimeout(this.offerTimer);
+    this.offerTimer = undefined;
+  }
+
+  /** Observe grant and offer receipt before the serialized peer work, which can await native setup. */
+  private readSignalingPayload(inner: RtcInnerMessage): (CallPayload & InfoPayload) | undefined {
+    const { data, dataType } = inner;
+    if (!data || (dataType !== "scall" && dataType !== "call" && dataType !== "info")) return;
+    let payload: CallPayload & InfoPayload;
+    try {
+      const value = JSON.parse(data);
+      if (!value || typeof value !== "object") return;
+      payload = value;
+    } catch {
+      return;
+    }
+    if (dataType === "info") {
+      if (payload.format === "CANDIDATE" || payload.candidate !== undefined) {
+        const candidate = payload.format === "CANDIDATE" ? payload.value : payload.candidate;
+        this.remoteCandidatesReceived ||= typeof candidate === "string" && candidate.length > 0;
+      } else if (remoteOffer(payload)) {
+        this.remoteOfferReceived = true;
+        this.establishment.order("offer");
+        this.clearOfferDeadline();
+      }
+    } else if (payload.status === 100 && payload.turn) {
+      this.establishment.order("grant");
+      if (this.offerWaitMs && !this.remoteOfferReceived && !this.connected && !this.offerTimer) {
+        this.offerTimer = setTimeout(() => {
+          const evidence = { waitMs: this.offerWaitMs, remoteCandidatesReceived: this.remoteCandidatesReceived };
+          this.establishment.offerDeadline(evidence);
+          this.note("offer", "failed", "offer_timeout");
+          this.closeWithOrigin("offer_timeout", new OfferWaitTimeout(evidence));
+        }, this.offerWaitMs);
+      }
+    } else if (payload.status === 486 || payload.status === 408) {
+      this.clearOfferDeadline();
+      this.remoteOfferReceived = false;
+      this.remoteCandidatesReceived = false;
+    }
+    return payload;
   }
 
   private waitForAuth(): Promise<void> {
@@ -377,26 +495,25 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     });
   }
 
-  private async onSignaling(inner: RtcInnerMessage): Promise<void> {
+  private async onSignaling(
+    dataType: RtcInnerMessage["dataType"],
+    payload: (CallPayload & InfoPayload) | undefined,
+    remoteHangup: RtcRemoteHangupEvidence | null,
+  ): Promise<void> {
     if (this.closed) return;
-    if (inner.dataType === "hangup") {
+    if (dataType === "hangup") {
+      this.connectionEvidence.remoteHangup = remoteHangup;
       this.closeWithOrigin("remote_hangup");
       return;
     }
-    if (!inner.data) return;
-    let payload: Record<string, unknown>;
-    try {
-      payload = JSON.parse(inner.data) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    switch (inner.dataType) {
+    if (!payload) return;
+    switch (dataType) {
       case "scall":
       case "call":
-        await this.onCall(payload as CallPayload);
+        await this.onCall(payload);
         return;
       case "info":
-        await this.onInfo(payload as InfoPayload);
+        await this.onInfo(payload);
         return;
       default:
         return;
@@ -408,7 +525,6 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
     const status = payload.status;
     if (status === 100 && payload.turn) {
       this.clearGrantDeadline();
-      this.establishment.order("grant");
       this.note("grant", "observed");
       this.callRetries = 0;
       this.turn = payload.turn;
@@ -418,7 +534,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
         await this.peer.init(payload.turn);
         this.note("peer_init", "succeeded");
       } catch (error) {
-        this.note("peer_init", "failed");
+        this.note("peer_init", "failed", "peer_setup_error");
         if (this.closed) return;
         this.peerInitFailure = error instanceof Error ? error : new Error(String(error));
         try {
@@ -460,7 +576,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       this.turn = undefined;
       this.connected = false;
       if (this.callRetries > (this.opts.maxCallRetries ?? 3)) {
-        this.note("call_retry", "failed");
+        this.note("call_retry", "failed", "signaling_rejected");
         this.emit("error", new Error(`RTC scall ${status} after ${this.callRetries - 1} retries`));
         return;
       }
@@ -471,7 +587,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
           this.signaling.sendCall(this.channelId);
           this.note("call", "succeeded");
         } catch (error) {
-          this.note("call", "failed");
+          this.note("call", "failed", "signaling_error");
           throw error;
         }
       }
@@ -489,10 +605,11 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       if (payload.candidate) this.peer.addRemoteCandidate(payload.candidate);
       return;
     }
-    const sdpText = payload.value ?? payload.sdp;
-    if (!sdpText || (payload.format !== "SDP" && !payload.sdp)) return;
-    if (this.sdpHandled) return;
-    this.establishment.order("offer");
+    const sdpText = remoteOffer(payload);
+    if (!sdpText || this.sdpHandled) return;
+    try {
+      this.connectionEvidence.reach("offer_received");
+    } catch {}
     if (!this.turn && (this.opts.peer?.icePolicy === "all" || this.opts.peer?.icePolicy === "relay")) {
       this.pendingOffer ??= payload;
       this.armGrantDeadline();
@@ -508,7 +625,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
         await this.peer.init();
         this.note("peer_init", "succeeded");
       } catch (error) {
-        this.note("peer_init", "failed");
+        this.note("peer_init", "failed", "peer_setup_error");
         throw error;
       }
       if (this.closed) {
@@ -528,7 +645,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       answer = await this.peer.handleRemoteOffer(offer);
       this.note("offer", "succeeded");
     } catch (error) {
-      this.note("offer", "failed");
+      this.note("offer", "failed", "peer_setup_error");
       throw error;
     }
     if (this.closed) {
@@ -540,7 +657,7 @@ export class RtcSession extends EventEmitter<RtcSessionEvents> {
       this.signaling.sendInfoSdp(this.peer.answerAsScallJson(answer), this.channelId);
       this.note("answer", "succeeded");
     } catch (error) {
-      this.note("answer", "failed");
+      this.note("answer", "failed", "signaling_error");
       throw error;
     }
     this.logger.debug(`[rtc] answered the hub's offer`);

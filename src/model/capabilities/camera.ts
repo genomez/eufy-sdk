@@ -2,7 +2,13 @@
 import { asBool, coerceEnumValue } from "../../core/util.js";
 import { DeviceType } from "../device-types.js";
 import { captureConfig, configObject, parameterCommand } from "./config-value.js";
-import { isIndoorCamera, isIndoorCamMini, isIndoorPanTiltS350, isStation9000 } from "../device-family.js";
+import {
+  isIndoorCamera,
+  isIndoorCamMini,
+  isIndoorPanTiltS350,
+  isStation9000,
+  isT8416OnT9000,
+} from "../device-family.js";
 import { setScalar, setPayload, setJson, hasCapability } from "./access.js";
 import { cameraPowerTier } from "./battery.js";
 import { AUDIO_CMD } from "./audio.js";
@@ -19,6 +25,7 @@ import { CameraDisabledError, type Command, type MediaProvider } from "../../cor
 export const CAMERA_CMD = {
   /** Camera on/off. switch is inverted: camera ON ⇒ 0, OFF ⇒ 1. */
   CAMERA_ENABLE: 1035,
+  PRIVACY_MODE: 6250,
   /**
    * Camera status LED on/off — the "power/recording" indicator. The
    * app JS has a sibling param `1056` (`APP_CMD_LIVEVIEW_LED_SWITCH`) for the SAME UI "Status Light"
@@ -396,8 +403,7 @@ export type CameraActions = Surface<typeof CAMERA_MEMBERS> & {
  *   floodlight-cams, disable-bit ON ⇒ 0 for battery/solo). The WIRE (level-1 int-string vs level-2
  *   direct-binary) is NOT decided here: it emits a `"auto"` scalar intent and the transport resolver
  *   picks the level by session (standalone ⇒ L1, HomeBase ⇒ L2).
- * - **privacy** = a multi-frame burst (`PRIVACY_MODE` 6250) — see the `p2p-privacy-burst` command;
- *   the sink plays the exact frame sequence.
+ * - **privacy** = a channel-scoped SET_PAYLOAD on T8416 with T9000, or the legacy P2P burst.
  */
 
 /**
@@ -451,9 +457,20 @@ function powerCommand(on: boolean, ctx: CommandContext): Command {
   return setScalar(CAMERA_CMD.CAMERA_ENABLE, powerValue(on, ctx), ctx, "auto");
 }
 
-/** Privacy mode: the multi-frame burst the sink plays. */
-function privacyCommand(enabled: boolean, channel: number): Command {
-  return { kind: "p2p-privacy-burst", enabled, channel };
+/** Camera and parent must both match the verified station privacy route. */
+function hasStationPrivacy(ctx: AvailabilityContext): boolean {
+  return ctx.homeBaseAttached === true && isT8416OnT9000(ctx.model, ctx.stationModel);
+}
+
+/** A station privacy request writes one addressed command. Other transports keep their P2P burst. */
+function privacyCommand(enabled: boolean, ctx: CommandContext): Command {
+  if (!hasStationPrivacy(ctx)) return { kind: "p2p-privacy-burst", enabled, channel: ctx.channel };
+  return {
+    kind: "set-channel-payload",
+    cmd: CAMERA_CMD.PRIVACY_MODE,
+    channel: ctx.channel,
+    payload: { switch: enabled ? 1 : 0 },
+  };
 }
 
 /**
@@ -901,21 +918,17 @@ export const CAMERA_MEMBERS = {
     write: (v, ctx) => setScalar(CAMERA_CMD.EAS_SWITCH, asBool(v) ? 1 : 0, ctx, "auto"),
   },
 
-  /**
-   * Privacy mode — the multi-frame burst. Nothing reports it back, so it is a setter with no getter, and
-   * it declares no param: the id the burst is built from is the transport's, not this capability's.
-   *
-   * Being write-only, it is named by `unobservableMembers(dev.camera())`, which distinguishes "this camera
-   * is not in privacy mode" from "this camera cannot say" rather than leaving both as `undefined`. That
-   * distinction matters most on the families whose power rides this same envelope — see {@link enabled}.
-   */
+  /** The T9000 reports T8416 privacy as its own parameter, independent of camera power. */
   privacy: {
+    param: CAMERA_CMD.PRIVACY_MODE,
     type: "bool",
     kind: "boolean",
-    writeOnly: true,
+    writeOnlyFor: (ctx) => !hasStationPrivacy(ctx),
+    retainWhenUnavailable: true,
+    writeAvailable: (ctx) => !hasStationPrivacy(ctx) || ctx.channelIsUnambiguous === true,
     provenance: "verified",
-    description: "Privacy mode (PRIVACY_MODE 6250) — the multi-frame burst the sink plays.",
-    write: (v, ctx) => privacyCommand(asBool(v), ctx.channel),
+    description: "Privacy mode (6250). A T8416 attached to T9000 reports the effective switch state.",
+    write: (v, ctx) => privacyCommand(asBool(v), ctx),
   },
   /**
    * The same status LED is reported under 1045 on ordinary cameras and 1716 on video doorbells. The

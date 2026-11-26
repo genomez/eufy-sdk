@@ -1,3 +1,4 @@
+import { buildIntStringCommandBody } from "../p2p/codec.js";
 import { buildDirectBinaryBody } from "../p2p/write-commands.js";
 import type { Command } from "../../core/contracts.js";
 import { buildPortalHeader } from "./portal-packet.js";
@@ -6,18 +7,22 @@ import { buildPortalHeader } from "./portal-packet.js";
 export const RTC_CONTROL_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set([
   "set-param",
   "p2p-station-scalar",
+  "p2p-int-string",
   "set-json",
   "set-payload",
+  "set-channel-payload",
   "raw-text",
 ]);
 
 /**
  * Live-verified layouts from diagnostics/t9000-command-encodings-20261114/COMMAND_STATUS
- * (2026-11-14). Admission is per parameter AND layout; unlisted new routes stay read-only.
+ * (2026-11-14), plus the T8214/T9000 spotlight verification (2026-11-17).
+ * Admission is per parameter and layout; unlisted routes stay read-only.
  */
 export const T9000_VERIFIED_CONTROL_LAYOUTS = {
   "direct-binary": [1011, 1035, 1045, 1207, 1214, 1230, 1240, 1241, 1401, 1403, 1702, 1703, 1704, 1705, 1706, 1708],
   "station-132": [1249, 1250, 1251],
+  "int-string": [1400],
   "raw-text": [2731],
 } as const;
 
@@ -27,7 +32,17 @@ const STRING_PARAMS = new Set([1286, 1718, 2731]);
 /** Ordinary control intents whose wire formats the RTC serializer owns. */
 type RtcControlCommand = Extract<
   Command,
-  { kind: "set-param" | "p2p-station-scalar" | "set-json" | "set-payload" | "set-json-raw" | "raw-text" }
+  {
+    kind:
+      | "set-param"
+      | "p2p-station-scalar"
+      | "p2p-int-string"
+      | "set-json"
+      | "set-payload"
+      | "set-channel-payload"
+      | "set-json-raw"
+      | "raw-text";
+  }
 >;
 
 /** Check the routed intent, including scalar shape, before acquiring a session. */
@@ -37,6 +52,25 @@ export function rtcCommandRoutable(cmd: Command): cmd is RtcControlCommand {
   if (id === undefined || !Number.isInteger(id) || id < 0 || id > 65535) return false;
   if (cmd.kind === "set-param" && cmd.form === "int-string") return false;
   if (cmd.kind === "set-json-raw") return false;
+  if (cmd.kind === "set-channel-payload")
+    return (
+      id === 6250 &&
+      Number.isInteger(cmd.channel) &&
+      cmd.channel >= 0 &&
+      cmd.channel < 255 &&
+      Object.keys(cmd.payload).length === 1 &&
+      Object.hasOwn(cmd.payload, "switch") &&
+      (cmd.payload.switch === 0 || cmd.payload.switch === 1)
+    );
+  if (cmd.kind === "p2p-int-string")
+    return (
+      (T9000_VERIFIED_CONTROL_LAYOUTS["int-string"] as readonly number[]).includes(id) &&
+      (cmd.value === 0 || cmd.value === 1) &&
+      Number.isInteger(cmd.channel) &&
+      cmd.channel >= 0 &&
+      cmd.channel < 255 &&
+      cmd.valueSub === cmd.channel
+    );
   if (cmd.kind === "raw-text")
     return (
       typeof cmd.text === "string" && (T9000_VERIFIED_CONTROL_LAYOUTS["raw-text"] as readonly number[]).includes(id)
@@ -62,10 +96,12 @@ export function rtcCommandIds(cmd: Command): { outerCmd: number; innerCmd: numbe
     case "set-json":
       return { outerCmd: 1700, innerCmd: cmd.param };
     case "set-payload":
+    case "set-channel-payload":
       return { outerCmd: 1350, innerCmd: cmd.cmd };
     case "set-param":
       return { outerCmd: cmd.param, innerCmd: cmd.param };
     case "p2p-station-scalar":
+    case "p2p-int-string":
     case "set-json-raw":
     case "raw-text":
       return { outerCmd: cmd.cmd, innerCmd: cmd.cmd };
@@ -84,6 +120,10 @@ export function buildRtcControlPacket(cmd: Command, accountId: string, channel: 
       body = buildDirectBinaryBody(cmd.value, accountId, cmd.kind === "set-param" ? channel : undefined);
       break;
     }
+    case "p2p-int-string":
+      if (channel !== cmd.channel) throw new RangeError("RTC int-string packet channel must match the intent");
+      body = buildIntStringCommandBody(cmd.value, cmd.valueSub, accountId);
+      break;
     case "raw-text":
       body = Buffer.from(cmd.text, "utf8");
       break;
@@ -93,6 +133,12 @@ export function buildRtcControlPacket(cmd: Command, accountId: string, channel: 
     case "set-json":
       body = Buffer.from(
         JSON.stringify({ account_id: accountId, cmd: cmd.param, commandType: cmd.param, data: cmd.data }),
+      );
+      break;
+    case "set-channel-payload":
+      if (channel !== cmd.channel) throw new RangeError("RTC payload packet channel must match the intent");
+      body = Buffer.from(
+        JSON.stringify({ account_id: accountId, cmd: cmd.cmd, mChannel: channel, mValue3: 0, payload: cmd.payload }),
       );
       break;
     case "set-payload":

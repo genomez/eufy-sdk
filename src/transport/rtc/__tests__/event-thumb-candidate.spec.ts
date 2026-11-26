@@ -434,7 +434,7 @@ describe("existing-owner stored thumbnail", () => {
           .mediaProviderFor(CAM)
           .live()
           .then((viewer) => viewer.stop());
-      if (kind === "renewal") state.refreshRetryAtMs = Date.now() + 7999;
+      if (kind === "renewal") state.refreshRetry = { dueAtMonotonicMs: performance.now() + 7999 };
       if (kind === "refresh") state.refreshPending = true;
       if (kind === "lease") state.leases++;
       if (kind === "queued") vi.spyOn(state.scheduler, "snapshot").mockReturnValue({ queued: 1 });

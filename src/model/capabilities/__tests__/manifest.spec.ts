@@ -66,7 +66,8 @@ const tableReads = (m: CapabilityModule, paramIds: Set<number>): string[] =>
       const v = member as ValueMember;
       // A getter installs only where the member is available for this device — the same one
       // availability decision the manifest and setter apply (here the ctx is a plain camera).
-      if (v.available && !v.available(ctxWith(paramIds))) return false;
+      const ctx = ctxWith(paramIds);
+      if (v.writeOnlyFor?.(ctx) || (v.available && !v.available(ctx))) return false;
       // Either wire installs a `readsFrom` member: its own param where it has one, or the OWNER's
       // payload that carries the same value on the other device family — exactly as `bindMembers`
       // resolves it. Its own `available` above still applies.

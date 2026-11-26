@@ -81,6 +81,7 @@ export interface NativePeerConnection {
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void;
   onStateChange(cb: (state: string) => void): void;
   onIceStateChange?(cb: (state: string) => void): void;
+  iceState?(): string;
   onGatheringStateChange(cb: (state: string) => void): void;
   onDataChannel(cb: (dc: NativeDataChannel) => void): void;
 }
@@ -325,6 +326,14 @@ export class RtcPeer extends EventEmitter<RtcPeerEvents> {
     pc.onDataChannel((dc) => this.wireChannel(dc.getLabel(), dc));
   }
 
+  /** Read native ICE on peer failure because the state callbacks can arrive in either order. */
+  hasFailedIce(): boolean {
+    try {
+      if (this.pc?.iceState?.() === "failed") return true;
+    } catch {}
+    return this.establishment.hasIceFailed;
+  }
+
   /** The hub offered: declare our channels, apply the offer, return the answer SDP to signal back. */
   async handleRemoteOffer(offerSdp: string): Promise<string> {
     const pc = this.pc;
@@ -488,6 +497,9 @@ export class RtcPeer extends EventEmitter<RtcPeerEvents> {
     dc.onOpen(() => {
       this.logger.debug(`[rtc] data channel open ${label}`);
       if (label !== COMMAND_CHANNEL) return;
+      try {
+        if (this.pc && this.channels.get(label) === dc) this.establishment.commandChannelOpened();
+      } catch {}
       void this.initFramer(dc)
         .then(() => {
           if (!this.pc || !dc.isOpen() || !this.framer?.isReady()) return;

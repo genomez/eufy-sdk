@@ -40,6 +40,8 @@ export interface StationWorkOptions<T> {
   replaceUnsent?: boolean;
   priority?: "late-check" | "report" | "routine";
   mergeKey?: string;
+  readId?: number;
+  onReadQueued?: (ownerReadId: number | undefined) => void;
   notBeforeMs?: number;
   sendByMs: number;
   signal?: AbortSignal;
@@ -157,6 +159,7 @@ export class StationWorkScheduler {
       job.options.notBeforeMs = Math.max(job.options.notBeforeMs ?? 0, options.notBeforeMs ?? 0);
     }
     const current = job;
+    options.onReadQueued?.(job.options.readId);
     options.onQueued?.(
       this.jobs.length,
       new Set(this.jobs.filter((j) => j !== job && j.options.kind === "write").map((j) => j.options.target)).size,

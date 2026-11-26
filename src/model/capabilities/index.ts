@@ -198,7 +198,12 @@ export function claimedParams(caps: Capability[], ctx: AvailabilityContext = {})
       const member = Object.values(getCapabilityModule(cap)?.members ?? {}).find(
         (m) => "type" in m && m.param === spec.paramType,
       );
-      if (member && "type" in member && member.retainWhenUnavailable && member.available && !member.available(ctx))
+      if (
+        member &&
+        "type" in member &&
+        member.retainWhenUnavailable &&
+        (isWriteOnly(member, ctx) || (member.available && !member.available(ctx)))
+      )
         continue;
       claimed.add(spec.paramType);
       for (const alias of spec.readAliases ?? []) claimed.add(alias.paramType);

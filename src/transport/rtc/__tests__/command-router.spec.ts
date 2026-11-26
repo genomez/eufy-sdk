@@ -7,6 +7,7 @@ import { RtcCommandRouter, type RtcCommandRouterDeps } from "../command-router.j
 import type { RtcSession, RtcSessionOptions } from "../session.js";
 import { buildPortalHeader, parsePortalHeader, PORTAL_HEADER_LENGTH, PortalLinkType } from "../portal-packet.js";
 import { PORTAL_CMD_SET_PAYLOAD, PORTAL_STATION_CHANNEL } from "../commands.js";
+import { buildIntStringCommandPayload, buildStringCommandPayload } from "../../p2p/codec.js";
 
 /** A stand-in for RtcSession: comes up on connect(), answers every send with a 1350 ACK unless told not to. */
 class FakeSession extends EventEmitter {
@@ -190,6 +191,28 @@ describe("RtcCommandRouter", () => {
     expect(sent(sessions[0]!.sent[1]!).body).toMatchObject({ payload: { mode_type: 2 } });
     // distinct segments, never 0 (the portal reserves it)
     expect(sent(sessions[0]!.sent[0]!).segment).not.toBe(sent(sessions[0]!.sent[1]!).segment);
+  });
+
+  it.each([0, 1])("sends one attached 6250 SET_PAYLOAD with switch %i and both channel fields", async (value) => {
+    const attached = { ...camera, model: "T8416" };
+    const { router, sessions } = makeRouter({
+      findDevice: (sn) => (sn === CAMERA ? attached : sn === SN ? station : undefined),
+      channelPayloadTargetAllowed: (device, parent, channel) =>
+        device.model === "T8416" && parent.model === "T9000" && channel === 2,
+    });
+    const command = { kind: "set-channel-payload" as const, cmd: 6250, channel: 2, payload: { switch: value } };
+    await expect(router.dispatchCommand(SN, command)).rejects.toThrow(/verified target/);
+    await expect(router.dispatchCommand(CAMERA, { ...command, channel: 3 })).rejects.toThrow(/channel/);
+    expect(sessions).toHaveLength(0);
+    await router.dispatchCommand(CAMERA, command);
+    expect(sessions[0]?.sent.map((frame) => sent(frame))).toEqual([
+      expect.objectContaining({
+        commandId: 1350,
+        channel: 2,
+        body: { account_id: "adminid", cmd: 6250, mChannel: 2, mValue3: 0, payload: { switch: value } },
+      }),
+    ]);
+    router.close();
   });
 
   it("routes an attached-device JSON intent through its parent's session and member identity", async () => {

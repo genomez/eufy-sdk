@@ -182,7 +182,7 @@ async function fixture(commandKeepaliveMs?: number) {
     live: Reflect.get(router, "lives").size === 0,
     taint: !owner.informationTainted,
     renewal:
-      (owner.refreshBusyCooldownAtMs ?? owner.refreshRetryAtMs ?? owner.connectedAtMs + 600000) - Date.now() > 30000,
+      (owner.refreshRetry?.dueAtMonotonicMs ?? owner.connectedAtMonotonicMs + 600000) - nativePerformance.now() > 30000,
   }).toEqual({ marker: true, latch: true, playback: true, table: true, live: true, taint: true, renewal: true });
   expect({
     covered: performance.now() - owner.playbackObservation.observedSinceMs >= 60000,
@@ -1151,7 +1151,7 @@ it("a renewal inside the capture window is deferred without aborting the clip", 
   const owner = Reflect.get(router, "sessions").get(station);
   clearTimeout(owner.refreshTimer);
   owner.refreshTimer = undefined;
-  owner.connectedAtMs = Date.now() - 599900;
+  owner.connectedAtMonotonicMs = nativePerformance.now() - 599900;
   Reflect.get(router, "armRefresh").call(router, station, owner);
   const pending = router.readEventPlaybackCandidate(station, { ...options(), clip });
   await vi.advanceTimersByTimeAsync(250);

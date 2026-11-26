@@ -35,6 +35,49 @@ const evidenced = (over: Partial<CommandContext> = {}): CommandContext => ({
 });
 
 describe("battery capability module", () => {
+  it.each(["T9000", "T9000A"])("withholds unsupported temperature and solar intensity on %s", (model) => {
+    const dev = Device.fromRecord("synthetic-station", {
+      model,
+      params: { 1101: "100", 1314: "97", 1198: "12", 1138: "0", 1309: "0" },
+    });
+    dev.bindActions(evidenced({ codec: "station", model }), { dispatch: async () => undefined });
+    const names = dev.properties.map((p) => p.name);
+    expect(names).toContain("battery");
+    expect(names).toContain("batteryHealth");
+    expect(names).not.toContain("batteryTemperature");
+    expect(names).not.toContain("solarIntensity");
+    expect(dev.battery!()).not.toHaveProperty("temperature");
+    expect(dev.battery!()).not.toHaveProperty("solarIntensity");
+    expect(dev.battery!()!.health).toBe(97);
+  });
+
+  it.each(["T8214", "T8217"])("omits placeholder health on the %s app family", (model) => {
+    const dev = Device.fromRecord("synthetic-doorbell", {
+      model,
+      params: { 1101: "80", 1198: "0" },
+    });
+    dev.bindActions(evidenced({ model }), { dispatch: async () => undefined });
+    expect(dev.properties.map((p) => p.name)).toContain("battery");
+    expect(dev.properties.map((p) => p.name)).not.toContain("batteryHealth");
+    expect(dev.battery!()).not.toHaveProperty("health");
+    expect(
+      dev
+        .describe()
+        .details.flatMap((c) => c.reads)
+        .map((r) => r.property),
+    ).not.toContain("batteryHealth");
+  });
+
+  it.each([0, 89])("retains a reported health value of %s on a supported model", (health) => {
+    const dev = Device.fromRecord("synthetic-camera", {
+      model: "T8134",
+      params: { 1101: "80", 1198: String(health) },
+    });
+    dev.bindActions(evidenced({ model: "T8134" }), { dispatch: async () => undefined });
+    expect(dev.properties.map((p) => p.name)).toContain("batteryHealth");
+    expect(dev.battery!()!.health).toBe(health);
+  });
+
   it("withholds camera workload members from stations while retaining battery readings", () => {
     const ctx = evidenced({ codec: "station", model: "T9000" });
     const names = propertiesOf(BATTERY.members!, ctx).map((p) => p.name);
@@ -73,6 +116,7 @@ describe("battery capability module", () => {
       "recordAutoStop",
       "batteryTemperature",
       "batteryHealth",
+      "batteryLifeEstimate",
       "solarIntensity",
       "solarConnected24h",
       "batteryPowerStats",
@@ -84,13 +128,13 @@ describe("battery capability module", () => {
     expect(BATTERY.detection?.evidenceParams).toContain(1101);
   });
 
-  it("names exactly eight cell params, pinned independently of the list itself", () => {
+  it("names exactly ten cell params, pinned independently of the list itself", () => {
     // The one place duplication is right. Every other assertion here iterates CELL_PARAMS, so dropping
     // an entry drops its own check with it — and since `cellGated` applies the gate FROM that list, a
     // deletion would silently un-gate a read and stay green. A test that takes its expectation from the
     // thing under test proves nothing about it, so the expected set is written out.
     expect([...CELL_PARAMS].sort((a, b) => a - b)).toEqual(
-      [1101, 1138, 1198, 1293, 2111, 3100, 6482, 1309].sort((a, b) => a - b),
+      [1101, 1138, 1198, 1293, 2111, 3100, 6482, 1309, 1313, 1314].sort((a, b) => a - b),
     );
   });
 
@@ -124,18 +168,19 @@ describe("battery capability module", () => {
     // The settings beside them stay, which is the whole reason the capability remains attached.
     expect(published("T8410P00")).toContain(BATTERY_PARAM.WORKING_MODE);
     expect(published("T8410P00")).toContain(BATTERY_PARAM.RECORD_DURATION);
-    // A real battery cam keeps every one of them.
-    for (const param of CELL_PARAMS) expect(published("T8114P00")).toContain(param);
+    // A real battery camera keeps its cell reads; station-only parameters remain excluded.
+    for (const param of CELL_PARAMS.filter((id) => id !== 1313 && id !== 1314))
+      expect(published("T8114P00")).toContain(param);
   });
 
-  it("fails OPEN: a record with no model keeps every cell read", () => {
+  it("fails OPEN for camera cell reads when the model is absent", () => {
     // The chosen direction, not an oversight. `notMainsCamera` matches a prefix, so a record carrying no
     // model matches nothing and publishes everything — the same as any model the list does not name.
     // A real battery camera never silently loses its charge because its record was thin; the cost is
     // that the guard is a floor, and a mains model nobody has enumerated still shows the sentinels.
     const published = (ctx: AvailabilityContext) =>
       new Set(propertiesOf(BATTERY.members!, ctx).map((p) => p.paramType));
-    for (const param of CELL_PARAMS) {
+    for (const param of CELL_PARAMS.filter((id) => id !== 1313 && id !== 1314)) {
       expect(published({} as AvailabilityContext), `no model should publish ${param}`).toContain(param);
       expect(published({ model: "" } as AvailabilityContext)).toContain(param);
     }
@@ -172,7 +217,18 @@ describe("battery capability module", () => {
     // answered 88 on a camera with no cell. The others came back under the dictionary's spelling
     // (`batteryTemp`, `devBatteryHealthyV2`, `solarPanelConnect24h`, `batteryPowerDatas`) — renamed,
     // not withheld.
-    const params = { 1101: "88", 1138: "30", 1198: "95", 2111: "0", 1309: "7", 6482: "1", 3100: "{}", 1293: "0" };
+    const params = {
+      1101: "88",
+      1138: "30",
+      1198: "95",
+      2111: "0",
+      1309: "7",
+      6482: "1",
+      3100: "{}",
+      1293: "0",
+      1313: "86400",
+      1314: "97",
+    };
     const of = (model: string) =>
       Device.fromRecord(`${model}P0000000000`, {
         deviceType: 30,

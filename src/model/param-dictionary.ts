@@ -617,6 +617,18 @@ export const SECURITY_PARAMS: Record<number, ParamDef> = {
     type: "number",
     provenance: "apk",
   },
+  /** T9000 seconds: live cloud read, owner-app matched 2026-11-17. */
+  1313: {
+    name: "stationBatteryLifeEstimate",
+    type: "number",
+    provenance: "verified",
+  },
+  /** T9000 health percent: live cloud read, owner-app matched 2026-11-17. */
+  1314: {
+    name: "stationBatteryHealth",
+    type: "number",
+    provenance: "verified",
+  },
   1362: {
     name: "param1362",
     type: "bool",

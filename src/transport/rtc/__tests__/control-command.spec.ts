@@ -74,7 +74,25 @@ describe("production RTC control bytes", () => {
     expect(rtcCommandRoutable({ kind: "set-param", param: 1400, value: 1, form: "int-string", channel: 2 })).toBe(
       false,
     );
-    expect(rtcCommandRoutable({ kind: "p2p-int-string", cmd: 1400, value: 1, valueSub: 2, channel: 2 })).toBe(false);
+  });
+  it.each([0, 1])("encodes every byte of the verified int-string light packet for value %i", (value) => {
+    const packet = buildRtcControlPacket(
+      { kind: "p2p-int-string", cmd: 1400, value, valueSub: 9, channel: 9 },
+      "fixture",
+      9,
+      7,
+    );
+    const expected = Buffer.alloc(152);
+    Buffer.from("585a594878058800000000070900000209000000", "hex").copy(expected);
+    expected.writeUInt32LE(value, 20);
+    expected.write("fixture", 24, "ascii");
+    expect(packet).toEqual(expected);
+  });
+  it("refuses unverified commands, values and channel layouts for int-string", () => {
+    const verified = { kind: "p2p-int-string", cmd: 1400, value: 1, valueSub: 9, channel: 9 } as const;
+    for (const change of [{ cmd: 1202 }, { value: 2 }, { valueSub: 0 }, { channel: 255, valueSub: 255 }])
+      expect(rtcCommandRoutable({ ...verified, ...change })).toBe(false);
+    expect(() => buildRtcControlPacket(verified, "fixture", 0, 7)).toThrow(/packet channel/);
   });
   it.each([1281, 1292, 1718, 1276])("retains the working 1350/0 envelope for %i", (cmd) => {
     const packet = buildRtcControlPacket(

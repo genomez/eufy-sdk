@@ -114,6 +114,7 @@ async function heldCloudCamera(
   const client = eufy as any;
   client.registry = new DeviceRegistry({
     mega: { post, getDeviceParamList: fetchParams } as never,
+    onCloudEvidence: client.registry.onCloudEvidence,
     onError: (error) => {
       throw error;
     },
@@ -152,6 +153,40 @@ async function heldCloudCamera(
 
 describe("cached cloud read discovery", () => {
   beforeEach(() => vi.restoreAllMocks());
+
+  it("refreshes value-linked privacy evidence on unchanged cloud polls only when reported", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(600_000);
+    const { dev, client, poll, seen } = await heldCloudCamera({ 6250: "0" }, "T8416");
+    const privacy = () => client.getStateEvidence(dev.sn).privacy;
+    expect(privacy()).toMatchObject({ source: "cloud_poll", receivedAtMs: 600_000 });
+    expect(dev.getProperties().privacy?.value).toBe(false);
+
+    clock.mockReturnValue(1_200_000);
+    expect((await poll({ 1101: "80", 6250: "0" })).params).toEqual([]);
+    expect(privacy()).toMatchObject({ source: "cloud_poll", receivedAtMs: 1_200_000 });
+    expect(seen).toEqual([]);
+
+    clock.mockReturnValue(1_800_000);
+    await poll({ 1101: "80" });
+    expect(privacy()?.receivedAtMs).toBe(1_200_000);
+    dev.applyParams({ 6250: "1" });
+    expect(privacy()).toMatchObject({ status: "stale", reason: "producer_conflict" });
+    await client.disconnect();
+  });
+
+  it("refreshes unchanged privacy evidence from the per-device cloud reply", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(600_000);
+    const { dev, client, fetchParams } = await heldCloudCamera({ 6250: "1" }, "T8416");
+    clock.mockReturnValue(1_200_000);
+    fetchParams.mockResolvedValueOnce({ params: [{ param_type: 6250, param_value: "1" }] });
+    const refreshed = await client.getDevice(dev.sn);
+    expect(refreshed.getProperties().privacy?.value).toBe(true);
+    expect(client.getStateEvidence(refreshed.sn).privacy).toMatchObject({
+      source: "cloud_poll",
+      receivedAtMs: 1_200_000,
+    });
+    await client.disconnect();
+  });
 
   it("binds a newly discovered read and setter to the current cached channel", async () => {
     const { dev, cloud, poll, dispatch, fetchParams } = await heldCloudCamera();
@@ -1121,6 +1156,7 @@ describe("generation-owned RTC state refresh", () => {
       cloudPollJoins: 1,
       outcome: "success",
     });
+    expect(refresh.mock.calls.at(-1)?.[2]).toBe("scheduled");
     expect(eufy.getStateRefreshDiagnostics().schedules.at(-1)).toMatchObject({
       delayMs: 30_000,
       consecutiveFailures: 0,
@@ -1129,6 +1165,62 @@ describe("generation-owned RTC state refresh", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(refresh).toHaveBeenCalledTimes(3);
+    await eufy.disconnect();
+  });
+
+  it("links a real facade sweep's cloud join to the read it reuses", async () => {
+    const { eufy, refresh } = fixture({ pollMs: 0, rtc: { stateRefreshMs: 30_000 } });
+    refresh.mockRestore();
+    vi.spyOn((eufy as any).rtc, "informationResultCurrent").mockReturnValue(true);
+    const read = {
+      notificationCorrelation: "temporal-only",
+      frame: {
+        commandId: 1103,
+        channel: 255,
+        isResponse: 0,
+        data: {
+          params: [{ channel: 255, param_type: 1550, param_value: 1 }],
+        },
+      },
+      acquisitionId: 15,
+    };
+    const transport = vi.spyOn((eufy as any).rtc, "refreshInformation").mockResolvedValue(read);
+    await (eufy as any).ensureRealtime();
+    const pending = Promise.withResolvers<typeof read>();
+    transport.mockReturnValueOnce(pending.promise);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const cloud = (eufy as any).pollOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport).toHaveBeenCalledTimes(2);
+    pending.resolve({ ...read, acquisitionId: 16 });
+    await cloud;
+    const state = eufy.getStateRefreshDiagnostics();
+    expect(state.recent.at(-1)).toMatchObject({
+      acquisitionIds: [16],
+      trigger: "scheduled",
+      cloudPollJoins: 1,
+      outcome: "success",
+    });
+    expect(state.operations.at(-1)).toMatchObject({ acquisitionId: 16, parameters: 1, outcome: "success" });
+    state.recent.at(-1)!.acquisitionIds.push(999);
+    expect(eufy.getStateRefreshDiagnostics().recent.at(-1)?.acquisitionIds).toEqual([16]);
+
+    const reportRead = Promise.withResolvers<typeof read>();
+    transport.mockReturnValueOnce(reportRead.promise);
+    const reportRefresh = eufy.refreshDeviceState(station, {}, "report_refresh");
+    const client = eufy as any;
+    client.reportRefreshes.set(station, { promise: reportRefresh });
+    const reused = client.refreshRealtimeStates(client.realtimeGeneration, "cloud_poll");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport).toHaveBeenCalledTimes(3);
+    reportRead.resolve({ ...read, acquisitionId: 17 });
+    await reused;
+    expect(eufy.getStateRefreshDiagnostics().recent.at(-1)).toMatchObject({
+      acquisitionIds: [17],
+      trigger: "cloud_poll",
+      outcome: "success",
+    });
+    expect(transport).toHaveBeenLastCalledWith(station, { source: "report_refresh" });
     await eufy.disconnect();
   });
 
@@ -1198,7 +1290,7 @@ describe("generation-owned RTC state refresh", () => {
     eufy.on("error", () => {});
     await (eufy as any).ensureRealtime();
     refresh.mockRejectedValue(new Error("Synthetic read failure"));
-    await vi.advanceTimersByTimeAsync(210_000);
+    await vi.advanceTimersByTimeAsync(150_000);
     for (const base of [30_000, 60_000, 120_000, 240_000, 300_000]) {
       const delay = Math.min(base + Math.floor(random * 1_001), 300_000);
       const calls = refresh.mock.calls.length;
@@ -1384,11 +1476,11 @@ describe("generation-owned RTC state refresh", () => {
         });
       }
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(read).toHaveBeenCalledExactlyOnceWith(station, {
-        signal: client.realtimeGeneration.abort.signal,
-        timeoutMs: 15_000,
-        waitForRenewal: true,
-      });
+      expect(read).toHaveBeenCalledExactlyOnceWith(
+        station,
+        { signal: client.realtimeGeneration.abort.signal, timeoutMs: 20_000, waitForRenewal: true },
+        "scheduled",
+      );
       expect(client.realtimeGeneration.stateRefreshDeferrals).toBeUndefined();
       if (busy === "target") {
         expect(exchange).not.toHaveBeenCalled();
@@ -1496,7 +1588,7 @@ describe("generation-owned RTC state refresh", () => {
     await vi.advanceTimersByTimeAsync(360_000);
     expect(eufy.getStateRefreshDiagnostics()).toMatchObject({ retryAttempt: 0 });
     expect(client.realtimeGeneration.stateRefreshDeferrals).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(210_000);
+    await vi.advanceTimersByTimeAsync(150_000);
     expect(eufy.getStateRefreshDiagnostics()).toMatchObject({ retryAttempt: 1 });
     const calls = refresh.mock.calls.length;
     await vi.advanceTimersByTimeAsync(60_000);
@@ -1523,7 +1615,7 @@ describe("generation-owned RTC state refresh", () => {
     await client.pollOnce();
     expect(client.realtimeGeneration.stateRefreshDeferrals).toBeUndefined();
     expect(eufy.getStateRefreshDiagnostics()).toMatchObject({ retryAttempt: success ? 0 : 1 });
-    if (success) await vi.advanceTimersByTimeAsync(210_000);
+    if (success) await vi.advanceTimersByTimeAsync(150_000);
     else expect(eufy.getStateRefreshDiagnostics().nextRetryAtMs).toBe(due);
     const calls = refresh.mock.calls.length;
     await vi.advanceTimersByTimeAsync(30_000);
@@ -1557,7 +1649,7 @@ describe("generation-owned RTC state refresh", () => {
       await client.ensureRealtime();
       expect(client.realtimeGeneration).not.toBe(old);
       expect(client.realtimeGeneration.stateRefreshDeferrals).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(210_000);
+      await vi.advanceTimersByTimeAsync(150_000);
       expect(eufy.getStateRefreshDiagnostics()).toMatchObject({ retryAttempt: 1 });
       const attempts = refresh.mock.calls.length;
       await vi.advanceTimersByTimeAsync(60_000);
@@ -1616,7 +1708,7 @@ describe("generation-owned RTC state refresh", () => {
     state.refresh.mockImplementation(async () => {
       throw connectionDeadline(station, 12_000);
     });
-    await vi.advanceTimersByTimeAsync(180_000);
+    await vi.advanceTimersByTimeAsync(120_000);
     expect(state.refresh).toHaveBeenCalledTimes(4);
     return state;
   }
@@ -1764,7 +1856,7 @@ describe("generation-owned RTC state refresh", () => {
     eufy.on("error", () => {});
     await (eufy as any).ensureRealtime();
     refresh.mockRejectedValue(new Error(message));
-    await vi.advanceTimersByTimeAsync(210_000);
+    await vi.advanceTimersByTimeAsync(150_000);
     expect(eufy.getStateRefreshDiagnostics().scheduledPaused).toBe(false);
     await vi.advanceTimersByTimeAsync(600_000);
     expect(refresh).toHaveBeenCalledTimes(8);
@@ -1777,7 +1869,7 @@ describe("generation-owned RTC state refresh", () => {
     eufy.on("error", () => {});
     await (eufy as any).ensureRealtime();
     refresh.mockRejectedValue(connectionDeadline(station, 12_000));
-    await vi.advanceTimersByTimeAsync(210_000);
+    await vi.advanceTimersByTimeAsync(150_000);
     expect(eufy.getStateRefreshDiagnostics().scheduledPaused).toBe(false);
     await vi.advanceTimersByTimeAsync(600_000);
     expect(refresh).toHaveBeenCalledTimes(8);
@@ -1796,7 +1888,7 @@ describe("generation-owned RTC state refresh", () => {
     refresh.mockImplementation(async () => {
       throw connectionDeadline(station, 12_000);
     });
-    await vi.advanceTimersByTimeAsync(210_000);
+    await vi.advanceTimersByTimeAsync(150_000);
     expect(eufy.getStateRefreshDiagnostics().scheduledPaused).toBe(false);
     await vi.advanceTimersByTimeAsync(600_000);
     expect(refresh).toHaveBeenCalledTimes(16);
@@ -1811,7 +1903,7 @@ describe("generation-owned RTC state refresh", () => {
     refresh.mockImplementation(async () => {
       throw connectionDeadline(station, 12_000);
     });
-    await vi.advanceTimersByTimeAsync(420_000);
+    await vi.advanceTimersByTimeAsync(300_000);
     expect(eufy.getStateRefreshDiagnostics().schedules.at(-1)?.delayMs).toBe(60_000);
     await vi.advanceTimersByTimeAsync(59_999);
     expect(refresh).toHaveBeenCalledTimes(4);
@@ -1846,8 +1938,8 @@ describe("generation-owned RTC state refresh", () => {
       if (index < 3 || !reachable) throw connectionDeadline(station, 12_000);
       return result;
     });
-    await vi.advanceTimersByTimeAsync(242_013 + (reachable ? 2_105 : 12_003));
-    expect(starts).toEqual([30_000, 68_003, 200_006, 242_013]);
+    await vi.advanceTimersByTimeAsync(182_013 + (reachable ? 2_105 : 12_003));
+    expect(starts).toEqual([30_000, 68_003, 140_006, 182_013]);
     expect(eufy.getStateRefreshDiagnostics().scheduledPaused).toBe(false);
     expect(eufy.getStateRefreshDiagnostics().schedules.at(-1)?.delayMs).toBe(reachable ? 30_000 : 60_000);
     await eufy.disconnect();
@@ -1875,8 +1967,8 @@ describe("generation-owned RTC state refresh", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(refresh).toHaveBeenCalledTimes(3);
-    expect(eufy.getStateRefreshDiagnostics().schedules.at(-1)?.delayMs).toBe(120_000);
-    await vi.advanceTimersByTimeAsync(120_000);
+    expect(eufy.getStateRefreshDiagnostics().schedules.at(-1)?.delayMs).toBe(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(refresh).toHaveBeenCalledTimes(4);
     expect(eufy.getStateRefreshDiagnostics().scheduledPaused).toBe(false);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -1956,7 +2048,7 @@ describe("generation-owned RTC state refresh", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(eufy.getStateRefreshDiagnostics().recent.at(-1)?.cloudPollJoins).toBe(1);
     expect(eufy.getStateRefreshDiagnostics().schedules.at(-1)).toMatchObject({
-      delayMs: 120_000,
+      delayMs: 60_000,
       consecutiveFailures: 2,
     });
     await eufy.disconnect();
@@ -2000,7 +2092,7 @@ describe("generation-owned RTC state refresh", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(refresh).toHaveBeenCalledTimes(3);
-    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(refresh).toHaveBeenCalledTimes(4);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(refresh).toHaveBeenCalledTimes(5);
@@ -2011,7 +2103,7 @@ describe("generation-owned RTC state refresh", () => {
         .getStateRefreshDiagnostics()
         .schedules.slice(-4)
         .map((item) => item.delayMs),
-    ).toEqual([60_000, 120_000, 30_000, 60_000]);
+    ).toEqual([60_000, 60_000, 30_000, 60_000]);
     refresh.mockResolvedValue(result);
     await (eufy as any).pollOnce();
     await vi.advanceTimersByTimeAsync(30_000);
@@ -2033,7 +2125,7 @@ describe("generation-owned RTC state refresh", () => {
     expect(refresh).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(1);
     expect((eufy as any).realtimeGeneration.stateRefreshFailures).toBe(2);
-    await vi.advanceTimersByTimeAsync(119_999);
+    await vi.advanceTimersByTimeAsync(59_999);
     expect(refresh).toHaveBeenCalledTimes(4);
     await vi.advanceTimersByTimeAsync(1);
     expect((eufy as any).realtimeGeneration.stateRefreshFailures).toBe(3);
@@ -2053,7 +2145,7 @@ describe("generation-owned RTC state refresh", () => {
         .schedules.slice(-3)
         .map((item) => [item.consecutiveFailures, item.delayMs]),
     ).toEqual([
-      [2, 120_000],
+      [2, 60_000],
       [3, 30_000],
       [4, 60_000],
     ]);
@@ -2143,17 +2235,27 @@ describe("generation-owned RTC state refresh", () => {
     await eufy.disconnect();
   });
 
+  it("uses a 20-second scheduled read budget and 15 seconds for startup and cloud reads", async () => {
+    const { eufy, refresh } = fixture({ pollMs: 0, rtc: { stateRefreshMs: 30_000 } });
+    await (eufy as any).ensureRealtime();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await (eufy as any).pollOnce();
+    expect(refresh.mock.calls.map(([, options]) => options?.timeoutMs)).toEqual([15_000, 20_000, 15_000]);
+    await eufy.disconnect();
+  });
+
   it("refreshes each supported station once at startup and each existing poll", async () => {
     const { eufy, refresh } = fixture();
     await (eufy as any).ensureRealtime();
     await (eufy as any).ensureRealtime();
-    expect(refresh).toHaveBeenCalledExactlyOnceWith(station, {
-      signal: expect.any(AbortSignal),
-      timeoutMs: 15_000,
-      waitForRenewal: true,
-    });
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(
+      station,
+      { signal: expect.any(AbortSignal), timeoutMs: 15_000, waitForRenewal: true },
+      "startup",
+    );
     await vi.advanceTimersByTimeAsync(1000);
     expect(refresh).toHaveBeenCalledTimes(2);
+    expect(refresh.mock.calls.at(-1)?.[2]).toBe("cloud_poll");
     await eufy.disconnect();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(refresh).toHaveBeenCalledTimes(2);

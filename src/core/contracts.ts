@@ -449,6 +449,8 @@ export type Command =
       mValue3?: number;
       form?: ScalarForm;
     }
+  /** SET_PAYLOAD with a channel repeated in its JSON envelope. */
+  | { kind: "set-channel-payload"; cmd: number; payload: Record<string, unknown>; channel: number }
   | { kind: "p2p-privacy-burst"; enabled: boolean; channel: number }
   | { kind: "p2p-station-scalar"; cmd: number; value: number; channel: number }
   /** P2P int-plus-string frame; the transport injects the authenticated account id string. */
