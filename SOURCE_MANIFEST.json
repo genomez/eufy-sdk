@@ -2140,8 +2140,8 @@
       "sha256": "4a879ff30d6a8314ecac9a2933178a50d1436bfc83589e5297539f481f10c3e0"
     },
     "src/transport/rtc/__tests__/connection-diagnostics.spec.ts": {
-      "bytes": 75779,
-      "sha256": "cef0c96f5a58299799e7894a6d32d9a2e5135c41bcd8fea8b4a6ffe427a7a26e"
+      "bytes": 75823,
+      "sha256": "aad598810edbdd36d559322f7471da59f3dcd54eab9c77386cf29a95997e37b2"
     },
     "src/transport/rtc/__tests__/control-command.spec.ts": {
       "bytes": 5987,
@@ -2256,8 +2256,8 @@
       "sha256": "278896a68bbcd47535370321871b4869790a0603fea8713a6ca8c79c898b3689"
     },
     "src/transport/rtc/__tests__/portal-packet.spec.ts": {
-      "bytes": 6214,
-      "sha256": "b8362914a12090d7f5a75f3377681f8ada3fe7ebb5dbf9283a49afb7909f38e4"
+      "bytes": 5465,
+      "sha256": "a8e5f2e261551155ca0354be7fa25b68c8dadef5b522f9995dfbd7895ada19c4"
     },
     "src/transport/rtc/__tests__/provider-lifecycle.spec.ts": {
       "bytes": 7701,

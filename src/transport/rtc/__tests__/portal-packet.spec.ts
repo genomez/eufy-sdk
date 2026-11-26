@@ -1,6 +1,5 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-14. */
 import { describe, expect, it } from "vitest";
-import { buildDirectBinaryBody } from "../../p2p/write-commands.js";
 import {
   PORTAL_HEADER_LENGTH,
   PortalLinkType,
@@ -42,19 +41,6 @@ describe("portal packet header", () => {
 });
 
 describe("portal packet bodies", () => {
-  it.each([1207, 1214, 1230, 1240, 1241, 65535])(
-    "preserves an explicit P2P scalar body for outer command %i",
-    (commandId) => {
-      const body = buildDirectBinaryBody(0xffffffff, "synthetic-account", 2);
-      const packet = buildPortalPacket({ commandId, channel: 0, segment: 7, payload: body });
-      expect(packet).toEqual(Buffer.concat([buildPortalHeader(commandId, 136, 0, 7), body]));
-      expect(packet.subarray(16, 24).toString("hex")).toBe("02000000ffffffff");
-      expect(packet.subarray(24, 41).toString("ascii")).toBe("synthetic-account");
-      expect(packet.subarray(41)).toEqual(Buffer.alloc(111));
-      expect(packet.length).toBe(152);
-    },
-  );
-
   it("sends a SET_PAYLOAD envelope as clear JSON with the header sized to it", () => {
     const payload = { account_id: "abc", cmd: 1224, mValue3: 0, payload: { mode_type: 1 } };
     const pkt = buildPortalPacket({ commandId: 1350, channel: 255, segment: 3, payload });

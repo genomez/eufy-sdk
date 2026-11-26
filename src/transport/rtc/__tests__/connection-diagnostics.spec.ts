@@ -197,7 +197,7 @@ afterEach(() => vi.restoreAllMocks());
 describe("remote offer deadline", () => {
   it.each([false, true])("expires 3000 ms after grant and ignores late signaling (trickle %s)", async (trickle) => {
     vi.useFakeTimers();
-    const f = fixture();
+    const f = fixture({ offerWaitMs: 3000 });
     const closed = vi.fn();
     f.session.on("close", closed);
     try {
@@ -378,7 +378,7 @@ describe("remote offer deadline", () => {
           if (index === 2) f.hub("info", { format: "CANDIDATE", value: "synthetic-candidate" });
         }
       });
-    });
+    }, { offerWaitMs: 3000 });
     try {
       (await router.sessionFor(SN)).release();
       await vi.advanceTimersByTimeAsync(33_100);
