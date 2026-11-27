@@ -124,6 +124,37 @@ describe("bounded contrary observation evidence", () => {
     f.observer.close();
   });
 
+  it("ignores a sibling camera's report while that sibling has its own watch on the same value", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const siblingOwner = f.intents.acceptValidated("station", "other", f.intents.allocate(), "light")!;
+    const sibling = f.observer.begin(
+      "station",
+      "other",
+      observeCommand(
+        { kind: "set-json", param: 1400, data: { value: 0 }, channel: 2 },
+        {
+          event: "property changed",
+          param: 1400,
+          property: "light",
+          expected: 0,
+          passiveReadback: true,
+          replaceableState: true,
+          lateEffectReadback: true,
+          timeoutMs: 14_000,
+        },
+      ),
+      siblingOwner,
+    );
+    expect(sibling).toBeDefined();
+    f.report(false, 1, "other", Date.now());
+    const confirmation = f.observer.confirm("camera", f.owner.ordinal);
+    await vi.advanceTimersByTimeAsync(1);
+    f.reads[0]!.resolve(f.response(false, { deviceParams: { other: { 1400: "0" } } }));
+    expect(await confirmation).toMatchObject({ confirmed: false, failureReason: "ack_only" });
+    f.observer.close();
+  });
+
   it("identifies another camera in a qualified confirmation read", async () => {
     vi.useFakeTimers();
     const f = fixture();

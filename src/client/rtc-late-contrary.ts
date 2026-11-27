@@ -224,12 +224,21 @@ export class RtcLateContraryObserver {
       this.accept(watch, watch.last);
   }
 
-  /** The exact decoded target and raw boolean must belong to the original current session. */
+  /**
+   * The exact decoded target and raw boolean must belong to the original current session. A sibling
+   * camera's report counts as other-channel evidence only while that sibling has no watch of its own on
+   * the same parameter, since its own command already explains the report.
+   */
   observe(device: string, params: Record<number, string>, identity: RtcReportIdentity, station?: string): void {
     if (station !== undefined && device !== station) {
       for (const candidate of this.watches.values()) {
         const raw = params[candidate.param];
-        if (candidate.station === station && candidate.device !== device && (raw === "0" || raw === "1"))
+        if (
+          candidate.station === station &&
+          candidate.device !== device &&
+          !this.watchedSibling(device, candidate.param) &&
+          (raw === "0" || raw === "1")
+        )
           this.noteOtherChannel(candidate, identity);
       }
     }
@@ -318,6 +327,11 @@ export class RtcLateContraryObserver {
         sessionGeneration: report.sessionGeneration,
         receivedAtMonotonicMs: report.receivedAtMonotonicMs,
       };
+  }
+
+  /** True when the device holds its own watch on this parameter. */
+  private watchedSibling(device: string, param: number): boolean {
+    return this.watches.get(device)?.param === param;
   }
 
   cancel(device: string, intent: number): void {
@@ -474,7 +488,12 @@ export class RtcLateContraryObserver {
           explicit &&
           Object.entries(read.deviceParams ?? {}).some(([device, params]) => {
             const value = params?.[watch.param];
-            return device !== watch.device && device !== watch.station && (value === "0" || value === "1");
+            return (
+              device !== watch.device &&
+              device !== watch.station &&
+              !this.watchedSibling(device, watch.param) &&
+              (value === "0" || value === "1")
+            );
           })
         )
           this.noteOtherChannel(watch, {
