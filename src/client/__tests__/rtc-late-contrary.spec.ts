@@ -3,7 +3,7 @@ import { observeCommand } from "../../core/contracts.js";
 import { CommandIntentRegistry } from "../command-intents.js";
 import { RtcLateContraryObserver, type LateContraryEffect } from "../rtc-late-contrary.js";
 
-function fixture(desired = false) {
+function fixture(desired = false, status: "acknowledged" | "ack_timeout" = "acknowledged") {
   const intents = new CommandIntentRegistry();
   const events: LateContraryEffect[] = [];
   let seq = 0;
@@ -46,22 +46,23 @@ function fixture(desired = false) {
     owner,
   );
   observer.finish(watch, {
-    status: "acknowledged",
+    status,
     sendAttempted: true,
     effect: "unconfirmed",
     sentAtMonotonicMs: Date.now(),
     sessionGeneration: 1,
   });
-  const report = (value: boolean, generation = 1) => {
+  const report = (value: boolean, generation = 1, device = "camera", at = Date.now()) => {
     const sequence = ++seq;
     observer.observe(
-      "camera",
+      device,
       { 1400: String(Number(value)) },
       {
         sequence,
         sessionGeneration: generation,
-        receivedAtMonotonicMs: Date.now(),
+        receivedAtMonotonicMs: at,
       },
+      "station",
     );
     return sequence;
   };
@@ -81,6 +82,35 @@ function fixture(desired = false) {
 afterEach(() => vi.useRealTimers());
 
 describe("bounded contrary observation evidence", () => {
+  it.each([
+    ["ack_only", "acknowledged", undefined],
+    ["no_report", "ack_timeout", undefined],
+    ["stale", "acknowledged", "stale"],
+    ["other_channel", "acknowledged", "other"],
+    ["contrary", "acknowledged", "opposite"],
+  ] as const)("reports %s without granting confirmation", async (failureReason, status, evidence) => {
+    vi.useFakeTimers();
+    const f = fixture(false, status);
+    if (evidence === "stale") f.report(false, 1, "camera", Date.now() - 1);
+    if (evidence === "other") f.report(true, 1, "other", Date.now());
+    if (evidence === "opposite") f.report(true);
+    const confirmation = f.observer.confirm("camera", f.owner.ordinal);
+    await vi.advanceTimersByTimeAsync(1);
+    f.reads[0]!.resolve(undefined);
+    expect(await confirmation).toMatchObject({ confirmed: false, failureReason });
+    expect(f.reads).toHaveLength(1);
+    f.observer.close();
+  });
+
+  it("marks an authoritative contrary report without altering its confirmed-read result", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const confirmation = f.observer.confirm("camera", f.owner.ordinal);
+    await vi.advanceTimersByTimeAsync(1);
+    f.reads[0]!.resolve(f.response(true));
+    expect(await confirmation).toMatchObject({ confirmed: true, observedValue: true, failureReason: "contrary" });
+    f.observer.close();
+  });
   it("preserves provisional unsent ownership until the command reports its actual new session", () => {
     vi.useFakeTimers();
     const f = fixture();

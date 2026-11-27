@@ -36,6 +36,7 @@ import {
   type SegmentCounter,
 } from "./portal-packet.js";
 import { PORTAL_CMD_SET_PAYLOAD, PORTAL_STATION_CHANNEL } from "./commands.js";
+import type { RtcLiveFramingReject, RtcLiveTimingRecorder } from "./live-timing.js";
 
 export const T9000Live = {
   /** Inner `cmd` that starts a live view (portal `lw`/`Ew`). */
@@ -123,10 +124,12 @@ function startsAnnexB(data: Buffer): boolean {
  * the declared extent must exhaust the body and stream type 1 denotes HEVC. A leading Annex B code
  * does not bypass framing validation; prefix-free input is outside this ingress contract.
  */
-function parseT9000VideoBody(body: Buffer): { data: Buffer; width: number; height: number } | undefined {
-  if (body.length < 22 || body.readUInt32LE(0) !== body.length - 22 || body[5] !== 1) return undefined;
+function parseT9000VideoBody(body: Buffer): { data: Buffer; width: number; height: number } | RtcLiveFramingReject {
+  if (body.length < 22) return "body_header";
+  if (body.readUInt32LE(0) !== body.length - 22) return "body_extent";
+  if (body[5] !== 1) return "codec";
   const data = body.subarray(22);
-  if (!startsAnnexB(data)) return undefined;
+  if (!startsAnnexB(data)) return "annex_b";
   return { data, width: body.readUInt16LE(10), height: body.readUInt16LE(12) };
 }
 
@@ -240,6 +243,7 @@ export interface RtcLiveOptions {
   onIdle?: () => void;
   /** Decoded ingress before any consumer delivery; cached frames never call this. */
   onSourceMedia?: () => void;
+  timing?: RtcLiveTimingRecorder;
   logger?: Logger;
   keepaliveMs?: number;
 }
@@ -259,6 +263,7 @@ export class RtcLive {
   private startSegment = -1;
   private startAcked = false;
   private contactAcked = false;
+  private timing?: ReturnType<RtcLiveTimingRecorder["begin"]>;
   private strayLogged = 0;
   private width = 0;
   private height = 0;
@@ -301,6 +306,7 @@ export class RtcLive {
 
   private start(): void {
     const { session, seg, accountId, logger } = this.opts;
+    const timing = (this.timing = this.opts.timing?.begin(this.opts.channel));
     this.started = true;
     session.on("mediaData", this.onMedia);
     session.on("commandData", this.onCmd);
@@ -314,9 +320,10 @@ export class RtcLive {
       this.fail(new Error(`rtc live channel ${this.opts.channel}: first IDR frame timed out`));
     }, T9000Live.FIRST_FRAME_TIMEOUT_MS);
     this.firstFrame.unref?.();
-    const sent = session.sendCommand(
-      buildT9000StartLive({ accountId, channel: this.opts.channel, segment: this.startSegment }),
-    );
+    const packet = buildT9000StartLive({ accountId, channel: this.opts.channel, segment: this.startSegment });
+    const sendOffset = timing?.offset() ?? 0;
+    const sent = session.sendCommand(packet);
+    if (sent) timing?.startSent(sendOffset);
     logger?.info?.(`[rtc] channel ${this.opts.channel} live start sent=${sent}`);
     if (!sent) throw new Error(`rtc live channel ${this.opts.channel}: command channel not open`);
     if (!this.started) throw new Error("RTC live session closed during start");
@@ -329,6 +336,7 @@ export class RtcLive {
   private stop(): void {
     if (!this.started) return;
     this.started = false;
+    this.timing?.end();
     const { session, seg, accountId, logger } = this.opts;
     if (this.keepalive) clearInterval(this.keepalive);
     this.keepalive = undefined;
@@ -382,6 +390,7 @@ export class RtcLive {
       frame.length >= PORTAL_HEADER_LENGTH + 4 &&
       header.paramLength >= 4
     ) {
+      this.timing?.startResponse();
       if (p.errCode === 0) this.contactAcked = true;
       if (this.startAcked || !this.firstFrame) return;
       this.startAcked = true;
@@ -398,7 +407,10 @@ export class RtcLive {
   private onMediaFrame(frame: Buffer, linkType: number): void {
     if (linkType !== PortalLinkType.LIVE) return;
     const h = parsePortalHeader(frame);
-    if (!h) return;
+    if (!h) {
+      this.timing?.reject("portal_header");
+      return;
+    }
     if (h.commandId !== T9000Live.MEDIA || h.channel !== this.mediaChannel) {
       if (this.strayLogged < 3) {
         this.strayLogged++;
@@ -408,10 +420,18 @@ export class RtcLive {
       }
       return;
     }
-    if (h.paramLength > frame.length - PORTAL_HEADER_LENGTH) return;
+    this.timing?.portalMedia();
+    if (h.paramLength > frame.length - PORTAL_HEADER_LENGTH) {
+      this.timing?.reject("portal_extent");
+      return;
+    }
     const body = frame.subarray(PORTAL_HEADER_LENGTH, PORTAL_HEADER_LENGTH + h.paramLength);
     const video = parseT9000VideoBody(body);
-    if (!video) return;
+    if (typeof video === "string") {
+      this.timing?.reject(video);
+      return;
+    }
+    this.timing?.parsedVideo();
     if (video.width > 0 && video.height > 0) {
       this.width = video.width;
       this.height = video.height;
@@ -425,6 +445,7 @@ export class RtcLive {
     const sets = this.retainParameterSets(data);
     if (!sets) return;
     const keyframe = isHevcKeyframe(data);
+    this.timing?.validVideo(keyframe);
     if (keyframe && this.firstFrame) {
       clearTimeout(this.firstFrame);
       this.firstFrame = undefined;
@@ -456,6 +477,7 @@ export class RtcLive {
     };
     const all = [...next.vps, ...next.sps, ...next.pps];
     if (all.length > 48 || all.reduce((size, nal) => size + nal.length, 0) > 65536) {
+      this.timing?.reject("parameter_sets");
       this.fail(new Error("RTC live parameter sets exceed retention limit"));
       return undefined;
     }

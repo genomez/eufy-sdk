@@ -1310,7 +1310,7 @@ export class EufyMega extends EventEmitter {
         );
         this.guardOwner().observe(stationSn, sn, params, identity?.sessionGeneration, identity?.receivedAtMonotonicMs);
         this.lateEffects.observe(sn, params);
-        if (identity) this.lateContrary.observe(sn, params, identity);
+        if (identity) this.lateContrary.observe(sn, params, identity, stationSn);
       }
       const device = this.liveDevices.get(sn)?.deref();
       const properties = Object.fromEntries(

@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LiveVideoFrame } from "../../../core/contracts.js";
 import { RtcLive, T9000Live } from "../live.js";
+import { RtcLiveTimingRecorder } from "../live-timing.js";
 import type { RtcSession } from "../session.js";
 import { buildPortalHeader, parsePortalHeader, PortalLinkType, SegmentCounter } from "../portal-packet.js";
 
@@ -13,7 +14,7 @@ const media = (bytes: Buffer, channel = 101) => {
   const body = Buffer.concat([header, bytes]);
   return Buffer.concat([buildPortalHeader(T9000Live.MEDIA, body.length, channel, 0, 0), body]);
 };
-function fixture() {
+function fixture(timing?: RtcLiveTimingRecorder) {
   const sent: Buffer[] = [];
   const session = Object.assign(new EventEmitter(), {
     sendCommand: vi.fn((packet: Buffer) => {
@@ -30,6 +31,7 @@ function fixture() {
     seg: new SegmentCounter(),
     accountId: "account",
     onIdle: idle,
+    timing,
     keepaliveMs: 1000,
   });
   const ack = (
@@ -66,6 +68,64 @@ function fixture() {
 describe("RTC live startup ownership", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+  it("records matching response, framed video, first IDR, and the last valid video across shared consumers", () => {
+    let clock = 200;
+    const timing = new RtcLiveTimingRecorder(() => clock);
+    const f = fixture(timing);
+    const c = f.live.attach();
+    const second = f.live.attach();
+    const emit = (frame: Buffer) => f.session.emit("mediaData", frame, PortalLinkType.LIVE);
+    clock += 3;
+    f.ack(0, { segment: 90 });
+    expect(timing.snapshot().recent[0]?.startResponseMs).toBeNull();
+    clock += 2;
+    f.ack(0);
+    clock += 5;
+    emit(Buffer.alloc(1));
+    emit(media(unit(1)).subarray(0, -1));
+    emit(media(Buffer.alloc(0)).subarray(0, 1));
+    clock += 10;
+    const codec = media(unit(1));
+    codec[codec.length - unit(1).length - 17] = 2;
+    emit(codec);
+    emit(media(Buffer.alloc(3)));
+    emit(media(unit(1)));
+    clock += 10;
+    emit(media(unit(19)));
+    clock += 20;
+    emit(media(unit(1)));
+    c.detach();
+    clock += 5;
+    second.detach();
+    clock += 7;
+    const row = timing.snapshot().recent[0]!;
+    expect(timing.snapshot().recent).toHaveLength(1);
+    expect(row).toMatchObject({
+      channel: 2,
+      startSentMs: 0,
+      startResponseMs: 5,
+      firstPortalMediaMs: 10,
+      firstParsedVideoMs: 20,
+      firstUsableKeyframeMs: 30,
+      lastValidVideoMs: 50,
+      lastValidVideoAgeMs: 12,
+      endedMs: 55,
+      framingRejects: { portal_header: 2, portal_extent: 1, codec: 1, annex_b: 1 },
+    });
+    row.framingRejects.codec = 5;
+    expect(timing.snapshot().recent[0]?.framingRejects.codec).toBe(1);
+  });
+  it("retains only sixteen sessions and distinguishes send refusal from a sent start", () => {
+    const timing = new RtcLiveTimingRecorder(() => 0);
+    for (let i = 0; i < 16; i++) timing.begin(i).end();
+    const f = fixture(timing);
+    f.session.sendCommand.mockReturnValue(false);
+    expect(() => f.live.attach()).toThrow(/command channel not open/);
+    const { limit, recent } = timing.snapshot();
+    expect(recent).toHaveLength(limit);
+    expect(recent[0]?.channel).toBe(1);
+    expect(recent.at(-1)).toMatchObject({ startSentMs: null, firstPortalMediaMs: null, endedMs: 0 });
+  });
   it.each([15_000, 24_999])("accepts a first IDR after %i milliseconds without restarting", (delay) => {
     const f = fixture();
     const c = f.live.attach();

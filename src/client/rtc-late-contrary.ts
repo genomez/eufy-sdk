@@ -40,9 +40,14 @@ export interface LateContraryConfirmation {
   observedValue?: boolean;
   confirmed: boolean;
   reason?: "read_budget_exhausted";
+  /** Passive evidence for an unverified or contrary result. */
+  failureReason?: LightConfirmationFailureReason;
   recoveryBusy: boolean;
   ageMs: number;
 }
+
+export type LightConfirmationFailureReason =
+  "ack_only" | "no_report" | "other_channel" | "contrary" | "stale" | "read_budget_exhausted" | "unverified";
 
 interface Watch {
   station: string;
@@ -52,6 +57,9 @@ interface Watch {
   desired: boolean;
   rawDesired: string;
   sentAt?: number;
+  evidenceSentAt?: number;
+  acknowledged?: boolean;
+  otherChannel?: Pick<RtcReportIdentity, "sessionGeneration" | "receivedAtMonotonicMs">;
   sessionGeneration?: number;
   active: boolean;
   matched: boolean;
@@ -187,6 +195,10 @@ export class RtcLateContraryObserver {
         (receipt.sessionGeneration !== undefined && receipt.sessionGeneration !== watch.sessionGeneration)
       )
         this.suspend(watch);
+      else if (receipt.sendAttempted && Number.isFinite(receipt.sentAtMonotonicMs)) {
+        watch.evidenceSentAt = receipt.sentAtMonotonicMs;
+        watch.acknowledged = receipt.status === "acknowledged";
+      }
       return;
     }
     if (
@@ -201,6 +213,8 @@ export class RtcLateContraryObserver {
       return;
     }
     watch.sentAt = receipt.sentAtMonotonicMs!;
+    watch.evidenceSentAt = watch.sentAt;
+    watch.acknowledged = receipt.status === "acknowledged";
     watch.sessionGeneration = receipt.sessionGeneration!;
     watch.active = true;
     this.stats.watched++;
@@ -211,7 +225,14 @@ export class RtcLateContraryObserver {
   }
 
   /** The exact decoded target and raw boolean must belong to the original current session. */
-  observe(device: string, params: Record<number, string>, identity: RtcReportIdentity): void {
+  observe(device: string, params: Record<number, string>, identity: RtcReportIdentity, station?: string): void {
+    if (station !== undefined) {
+      for (const candidate of this.watches.values()) {
+        const raw = params[candidate.param];
+        if (candidate.station === station && candidate.device !== device && (raw === "0" || raw === "1"))
+          this.noteOtherChannel(candidate, identity);
+      }
+    }
     const watch = this.watches.get(device);
     if (!watch || !this.current(watch)) return;
     const raw = params[watch.param];
@@ -246,19 +267,57 @@ export class RtcLateContraryObserver {
       watch.contrary = false;
       watch.detectionExhausted = false;
     }
+    const confirmed =
+      result !== undefined &&
+      this.current(watch) &&
+      watch.owner.ordinal === intent &&
+      !this.deps.recoveryBusy(device, intent);
+    const failureReason = confirmed && result === watch.desired ? undefined : this.failureReason(watch, intent, result);
     return {
       intent,
       desiredValue: watch.desired,
       ...(result === undefined ? {} : { observedValue: result }),
       ...(watch.verificationExhausted ? { reason: "read_budget_exhausted" as const } : {}),
-      confirmed:
-        result !== undefined &&
-        this.current(watch) &&
-        watch.owner.ordinal === intent &&
-        !this.deps.recoveryBusy(device, intent),
+      ...(failureReason === undefined ? {} : { failureReason }),
+      confirmed,
       recoveryBusy: this.deps.recoveryBusy(device, intent),
       ageMs: this.age(watch),
     };
+  }
+
+  private failureReason(watch: Watch, intent: number, result: boolean | undefined): LightConfirmationFailureReason {
+    if (!this.current(watch) || watch.owner.ordinal !== intent) return "unverified";
+    if (result === !watch.desired) return "contrary";
+    if (watch.verificationExhausted) return "read_budget_exhausted";
+    const sent = watch.evidenceSentAt ?? watch.sentAt!;
+    if (watch.last && watch.last.receivedAtMonotonicMs >= sent)
+      return watch.last.value === watch.desired ? "unverified" : "contrary";
+    if (
+      watch.otherChannel &&
+      (watch.sessionGeneration === undefined || watch.otherChannel.sessionGeneration === watch.sessionGeneration) &&
+      watch.otherChannel.receivedAtMonotonicMs >= sent
+    )
+      return "other_channel";
+    if (watch.last) return "stale";
+    return watch.acknowledged ? "ack_only" : "no_report";
+  }
+
+  private noteOtherChannel(
+    watch: Watch,
+    report: Pick<RtcReportIdentity, "sessionGeneration" | "receivedAtMonotonicMs">,
+  ): void {
+    if (
+      this.current(watch) &&
+      (!watch.active ||
+        watch.sessionGeneration === undefined ||
+        report.sessionGeneration === watch.sessionGeneration) &&
+      Number.isFinite(report.receivedAtMonotonicMs) &&
+      report.receivedAtMonotonicMs >= (watch.otherChannel?.receivedAtMonotonicMs ?? -Infinity)
+    )
+      watch.otherChannel = {
+        sessionGeneration: report.sessionGeneration,
+        receivedAtMonotonicMs: report.receivedAtMonotonicMs,
+      };
   }
 
   cancel(device: string, intent: number): void {
@@ -277,6 +336,7 @@ export class RtcLateContraryObserver {
 
   /** Session retirement invalidates evidence while preserving original ownership, expiry and read budgets. */
   private suspend(watch: Watch): void {
+    watch.otherChannel = undefined;
     if (!watch.active) {
       watch.last = undefined;
       return;
@@ -406,10 +466,23 @@ export class RtcLateContraryObserver {
         read.completedAtMonotonicMs! > this.now() ||
         !Number.isSafeInteger(read.receivedSequence) ||
         read.receivedSequence! <= sequence ||
-        (watch.last?.sequence ?? 0) > read.receivedSequence! ||
-        (raw !== "0" && raw !== "1")
+        (watch.last?.sequence ?? 0) > read.receivedSequence!
       )
         return undefined;
+      if (raw !== "0" && raw !== "1") {
+        if (
+          explicit &&
+          Object.entries(read.deviceParams ?? {}).some(([device, params]) => {
+            const value = params?.[watch.param];
+            return device !== watch.device && (value === "0" || value === "1");
+          })
+        )
+          this.noteOtherChannel(watch, {
+            sessionGeneration: read.sessionGeneration!,
+            receivedAtMonotonicMs: read.completedAtMonotonicMs!,
+          });
+        return undefined;
+      }
       if (sessionGeneration === undefined) watch.sessionGeneration = read.sessionGeneration;
       return raw === watch.rawDesired ? watch.desired : !watch.desired;
     } catch {

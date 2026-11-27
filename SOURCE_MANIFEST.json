@@ -504,8 +504,8 @@
       "sha256": "83950626c4d4bbb525e22fc91105f70493b37135a1a9c1a4066180fe6cfb5c8a"
     },
     "src/client/__tests__/rtc-late-contrary.spec.ts": {
-      "bytes": 12076,
-      "sha256": "afb401d83e4ebf480faed424d759468831cb7290d41d179289074177d87ba2c5"
+      "bytes": 13512,
+      "sha256": "3baac3814c3086a92fb453468dc2d18425e104a18abf668b2e28b7fde14319e5"
     },
     "src/client/__tests__/rtc-late-effect.spec.ts": {
       "bytes": 8666,
@@ -612,8 +612,8 @@
       "sha256": "4edda7167c74536d300e1f081d30425979b7ca1073bade885fc837da2569e783"
     },
     "src/client/eufy-mega.ts": {
-      "bytes": 248117,
-      "sha256": "dd91fb329d836676e6ef81e433ba834edcaab03222772fdbc93ecbc4c5f67e75"
+      "bytes": 248128,
+      "sha256": "f32eb718e08e0903fc9408e4a3032d12c0acd447bbee5e3f417f5d40a88492ef"
     },
     "src/client/event-routing-diagnostics.ts": {
       "bytes": 4448,
@@ -640,8 +640,8 @@
       "sha256": "4babd199d9812ca0d78c52b2f5281317cd6b6bb82feda10629ec5b44056caff5"
     },
     "src/client/rtc-late-contrary.ts": {
-      "bytes": 16504,
-      "sha256": "02160349dabc7fff09439b9cb3af98e75b0f5b7a30e2fd8de2d5943362eb63e5"
+      "bytes": 19767,
+      "sha256": "6dca69e4a947b60f9beae7a4b900a0165d279f19a4ff8850973e3a399e2f2c25"
     },
     "src/client/rtc-late-effect.ts": {
       "bytes": 19395,
@@ -2208,8 +2208,8 @@
       "sha256": "c7fe3a85392d5a741ae0d04a71d284545972dc38acab8beb303acafef4c5a11e"
     },
     "src/transport/rtc/__tests__/live-start-lifecycle.spec.ts": {
-      "bytes": 10902,
-      "sha256": "7c80cebb20023d86a19cd7ff9f82c0428b448d78749e39e8d2733f01b8ff4055"
+      "bytes": 13173,
+      "sha256": "b2c5a61a5e5db0792956e81d76a76036782505fd1ca75edb6ea2353515c2eb2c"
     },
     "src/transport/rtc/__tests__/live.spec.ts": {
       "bytes": 20511,
@@ -2368,8 +2368,8 @@
       "sha256": "54be72e80b53baffb8ff7e01519e10dc7e4950d1774ea99d49fe02a87159cd18"
     },
     "src/transport/rtc/command-router.ts": {
-      "bytes": 197201,
-      "sha256": "138adae29a524362fd756ac4bc6590aa606e87fb2273be566b6e524c0c2f9ed9"
+      "bytes": 197421,
+      "sha256": "a5b70007b0a1772b68571dbe6564f1f15ec1224596f8fcac413d64357766aab8"
     },
     "src/transport/rtc/command-transport-evidence.ts": {
       "bytes": 4845,
@@ -2427,9 +2427,13 @@
       "bytes": 1960,
       "sha256": "74353add04b1f03d0f6ef7e6b78cb2ee8c64b168f74e703b73d4c12296c1d658"
     },
+    "src/transport/rtc/live-timing.ts": {
+      "bytes": 2554,
+      "sha256": "b477f00b7aa4096a8fcac0e2b110c8276029cf3c325ef48e680273a419d17d62"
+    },
     "src/transport/rtc/live.ts": {
-      "bytes": 18474,
-      "sha256": "f8d55729572909a3f3622338a6e70e06ceed4e0452e1c5faf5d035f2174a0b29"
+      "bytes": 19292,
+      "sha256": "954973fe7a78f4c5dbf36b3dfeb0ff12397413e45186d16ae81e8243582bf8e3"
     },
     "src/transport/rtc/peer.ts": {
       "bytes": 28604,

@@ -90,6 +90,7 @@ import { markRetiredInformationRead, markRenewalInformationRead } from "./retire
 import { connectionDeadline, OfferWaitTimeout, type OfferWaitEvidence } from "./connection-deadline.js";
 import { informationPayload, wrappedInformationPayload } from "./camera-info.js";
 import { RtcLive, type RtcLiveConsumer } from "./live.js";
+import { RtcLiveTimingRecorder } from "./live-timing.js";
 import { openReadableFromConsumer } from "../p2p/readable-egress.js";
 import type { Consumer } from "../p2p/shared-live-source.js";
 import { rtcSnapshot } from "./snapshot.js";
@@ -704,6 +705,7 @@ export class RtcCommandRouter {
   private refreshStats: RtcSessionRefreshDiagnostics = this.emptyRefreshStats();
   private readonly renewalConnectionFailures = new WeakMap<object, ConnectionFailureReference>();
   private readonly ownerSessionEnds: RtcOwnerSessionEndDiagnostics = { evicted: 0, recent: [] };
+  private readonly liveTiming = new RtcLiveTimingRecorder();
   private keepaliveStats: RtcKeepaliveDiagnostics;
 
   constructor(private readonly deps: RtcCommandRouterDeps) {
@@ -718,7 +720,10 @@ export class RtcCommandRouter {
 
   /** Detached bounded bring-up evidence retained across router resets. */
   getConnectionDiagnostics() {
-    return this.connectionEvidence.snapshot(this.refreshOwnerIncarnation, this.epoch);
+    return {
+      ...this.connectionEvidence.snapshot(this.refreshOwnerIncarnation, this.epoch),
+      liveTiming: this.liveTiming.snapshot(),
+    };
   }
 
   /** Detached counters; reading them creates no connection or timer. */
@@ -4211,6 +4216,7 @@ export class RtcCommandRouter {
             channel,
             accountId: lease.accountId,
             logger: this.deps.logger,
+            timing: this.liveTiming,
             onSourceMedia: () => {
               if (
                 unambiguous &&
