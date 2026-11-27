@@ -111,6 +111,28 @@ describe("bounded contrary observation evidence", () => {
     expect(await confirmation).toMatchObject({ confirmed: true, observedValue: true, failureReason: "contrary" });
     f.observer.close();
   });
+
+  it("uses only camera evidence from the watched station and session", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    f.report(true, 1, "station");
+    f.report(true, 2, "other");
+    const confirmation = f.observer.confirm("camera", f.owner.ordinal);
+    await vi.advanceTimersByTimeAsync(1);
+    f.reads[0]!.resolve(f.response(true, { deviceParams: { station: { 1400: "1" } } }));
+    expect(await confirmation).toMatchObject({ confirmed: false, failureReason: "ack_only" });
+    f.observer.close();
+  });
+
+  it("identifies another camera in a qualified confirmation read", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const confirmation = f.observer.confirm("camera", f.owner.ordinal);
+    await vi.advanceTimersByTimeAsync(1);
+    f.reads[0]!.resolve(f.response(true, { deviceParams: { other: { 1400: "1" } } }));
+    expect(await confirmation).toMatchObject({ confirmed: false, failureReason: "other_channel" });
+    f.observer.close();
+  });
   it("preserves provisional unsent ownership until the command reports its actual new session", () => {
     vi.useFakeTimers();
     const f = fixture();

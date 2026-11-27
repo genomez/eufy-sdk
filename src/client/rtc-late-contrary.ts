@@ -226,7 +226,7 @@ export class RtcLateContraryObserver {
 
   /** The exact decoded target and raw boolean must belong to the original current session. */
   observe(device: string, params: Record<number, string>, identity: RtcReportIdentity, station?: string): void {
-    if (station !== undefined) {
+    if (station !== undefined && device !== station) {
       for (const candidate of this.watches.values()) {
         const raw = params[candidate.param];
         if (candidate.station === station && candidate.device !== device && (raw === "0" || raw === "1"))
@@ -290,15 +290,15 @@ export class RtcLateContraryObserver {
     if (result === !watch.desired) return "contrary";
     if (watch.verificationExhausted) return "read_budget_exhausted";
     const sent = watch.evidenceSentAt ?? watch.sentAt!;
-    if (watch.last && watch.last.receivedAtMonotonicMs >= sent)
-      return watch.last.value === watch.desired ? "unverified" : "contrary";
+    const last = watch.last?.sessionGeneration === watch.sessionGeneration ? watch.last : undefined;
+    if (last && last.receivedAtMonotonicMs >= sent) return last.value === watch.desired ? "unverified" : "contrary";
     if (
       watch.otherChannel &&
       (watch.sessionGeneration === undefined || watch.otherChannel.sessionGeneration === watch.sessionGeneration) &&
       watch.otherChannel.receivedAtMonotonicMs >= sent
     )
       return "other_channel";
-    if (watch.last) return "stale";
+    if (last) return "stale";
     return watch.acknowledged ? "ack_only" : "no_report";
   }
 
@@ -474,7 +474,7 @@ export class RtcLateContraryObserver {
           explicit &&
           Object.entries(read.deviceParams ?? {}).some(([device, params]) => {
             const value = params?.[watch.param];
-            return device !== watch.device && (value === "0" || value === "1");
+            return device !== watch.device && device !== watch.station && (value === "0" || value === "1");
           })
         )
           this.noteOtherChannel(watch, {
