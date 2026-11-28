@@ -12,7 +12,27 @@ const framingRejects = {
 };
 export type RtcLiveFramingReject = keyof typeof framingRejects;
 
-export interface RtcLiveTiming {
+const reorderStats = {
+  framesReordered: 0,
+  holdEvents: 0,
+  maxHeldFrames: 0,
+  maxHoldMs: 0,
+  holdTimeouts: 0,
+  resyncs: 0,
+  framesSkippedToResync: 0,
+  lateFramesDropped: 0,
+  holdDisabled: 0,
+  holdDisabledReason: 0,
+};
+export type RtcLiveReorderMetric = keyof typeof reorderStats;
+
+function recordReorder(stats: typeof reorderStats, metric: RtcLiveReorderMetric, value: number): void {
+  if (metric === "holdDisabledReason") stats[metric] = value;
+  else if (metric === "maxHeldFrames" || metric === "maxHoldMs") stats[metric] = Math.max(stats[metric], value);
+  else stats[metric] = Math.min(Number.MAX_SAFE_INTEGER, stats[metric] + value);
+}
+
+export interface RtcLiveTiming extends Record<RtcLiveReorderMetric, number> {
   channel: number | null;
   startedAtMs: number;
   startSentMs: number | null;
@@ -28,6 +48,7 @@ export interface RtcLiveTiming {
 /** One interval per source, shared by all consumers of the station play slot. */
 export class RtcLiveTimingRecorder {
   private readonly recent: { row: RtcLiveTiming; origin: number }[] = [];
+  private readonly totals = { ...reorderStats };
 
   constructor(private readonly now = () => performance.now()) {}
 
@@ -44,6 +65,7 @@ export class RtcLiveTimingRecorder {
       lastValidVideoMs: null,
       endedMs: null,
       framingRejects: { ...framingRejects },
+      ...reorderStats,
     };
     this.recent.push({ row, origin });
     if (this.recent.length > LIMIT) this.recent.shift();
@@ -62,6 +84,10 @@ export class RtcLiveTimingRecorder {
       reject: (reason: RtcLiveFramingReject) => {
         row.framingRejects[reason] = Math.min(Number.MAX_SAFE_INTEGER, row.framingRejects[reason] + 1);
       },
+      reorder: (metric: RtcLiveReorderMetric, value = 1) => {
+        recordReorder(row, metric, value);
+        recordReorder(this.totals, metric, value);
+      },
       end: () => (row.endedMs ??= offset()),
     };
   }
@@ -70,6 +96,7 @@ export class RtcLiveTimingRecorder {
     const now = this.now();
     return {
       limit: LIMIT,
+      totals: { ...this.totals },
       recent: this.recent.map(({ row, origin }) => ({
         ...row,
         lastValidVideoAgeMs: row.lastValidVideoMs === null ? null : Math.floor(now - origin) - row.lastValidVideoMs,

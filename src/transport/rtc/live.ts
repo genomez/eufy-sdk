@@ -37,6 +37,7 @@ import {
 } from "./portal-packet.js";
 import { PORTAL_CMD_SET_PAYLOAD, PORTAL_STATION_CHANNEL } from "./commands.js";
 import type { RtcLiveFramingReject, RtcLiveTimingRecorder } from "./live-timing.js";
+import { RtcLiveReorder } from "./live-reorder.js";
 
 export const T9000Live = {
   /** Inner `cmd` that starts a live view (portal `lw`/`Ew`). */
@@ -264,6 +265,7 @@ export class RtcLive {
   private startAcked = false;
   private contactAcked = false;
   private timing?: ReturnType<RtcLiveTimingRecorder["begin"]>;
+  private reorder?: RtcLiveReorder<LiveVideoFrame & { missingSets?: ParamSets }>;
   private strayLogged = 0;
   private width = 0;
   private height = 0;
@@ -307,6 +309,16 @@ export class RtcLive {
   private start(): void {
     const { session, seg, accountId, logger } = this.opts;
     const timing = (this.timing = this.opts.timing?.begin(this.opts.channel));
+    this.reorder = new RtcLiveReorder({
+      deliver: ({ missingSets, ...out }) => {
+        for (const c of this.consumers)
+          c.deliver(c.awaitingKeyframe && missingSets ? { ...out, data: prefixParamSets(out.data, missingSets) } : out);
+      },
+      rearm: () => {
+        for (const c of this.consumers) c.awaitingKeyframe = true;
+      },
+      record: timing?.reorder,
+    });
     this.started = true;
     session.on("mediaData", this.onMedia);
     session.on("commandData", this.onCmd);
@@ -336,6 +348,8 @@ export class RtcLive {
   private stop(): void {
     if (!this.started) return;
     this.started = false;
+    this.reorder?.stop();
+    this.reorder = undefined;
     this.timing?.end();
     const { session, seg, accountId, logger } = this.opts;
     if (this.keepalive) clearInterval(this.keepalive);
@@ -442,7 +456,8 @@ export class RtcLive {
       } catch {}
     }
     const data = video.data;
-    const sets = this.retainParameterSets(data);
+    const nals = splitAnnexbNals(data);
+    const sets = this.retainParameterSets(nals);
     if (!sets) return;
     const keyframe = isHevcKeyframe(data);
     this.timing?.validVideo(keyframe);
@@ -450,20 +465,18 @@ export class RtcLive {
       clearTimeout(this.firstFrame);
       this.firstFrame = undefined;
     }
-    const out: LiveVideoFrame = {
+    this.reorder?.push(nals, {
       codec: "h265",
       data,
       keyframe,
       width: this.width,
       height: this.height,
-    };
-    for (const c of this.consumers)
-      c.deliver(c.awaitingKeyframe && keyframe ? { ...out, data: prefixParamSets(data, sets) } : out);
+      missingSets: keyframe ? sets : undefined,
+    });
   }
 
   /** Retain bounded parameter sets and answer only sets missing from the current access unit. */
-  private retainParameterSets(data: Buffer): ParamSets | undefined {
-    const nals = splitAnnexbNals(data);
+  private retainParameterSets(nals: Buffer[]): ParamSets | undefined {
     const supplied = {
       vps: nals.filter((n) => n.length >= 2 && ((n[0]! >> 1) & 63) === 32),
       sps: nals.filter((n) => n.length >= 2 && ((n[0]! >> 1) & 63) === 33),

@@ -19,6 +19,7 @@ import {
   SegmentCounter,
 } from "../portal-packet.js";
 import { parsePtcsHeader } from "../ptcs-framer.js";
+import { RtcLiveTimingRecorder } from "../live-timing.js";
 
 /** A session that records what is sent and lets the test push media frames in. */
 class FakeSession extends EventEmitter {
@@ -69,6 +70,246 @@ function acknowledgeStart(session: FakeSession): void {
     PortalLinkType.COMMAND,
   );
 }
+
+function bits(value: number, length: number): string {
+  return value.toString(2).padStart(length, "0");
+}
+
+function golomb(value: number): string {
+  const code = (value + 1).toString(2);
+  return "0".repeat(code.length - 1) + code;
+}
+
+/** Encode a synthetic NAL header and escaped RBSP prefix. */
+function hevcNal(type: number, header: string): Buffer {
+  const syntax = header + "1";
+  const padded = syntax.padEnd(Math.ceil(syntax.length / 8) * 8, "0");
+  const escaped: number[] = [];
+  let zeros = 0;
+  for (let i = 0; i < padded.length; i += 8) {
+    const byte = Number.parseInt(padded.slice(i, i + 8), 2);
+    if (zeros === 2 && byte <= 3) {
+      escaped.push(3);
+      zeros = 0;
+    }
+    escaped.push(byte);
+    zeros = byte === 0 ? zeros + 1 : 0;
+  }
+  return Buffer.concat([START, Buffer.from([type << 1, 1, ...escaped])]);
+}
+
+const reorderSps = hevcNal(
+  33,
+  "00000001" +
+    "00000001" +
+    "0".repeat(16) +
+    "00000011" +
+    "0".repeat(64) +
+    golomb(0) +
+    golomb(1) +
+    golomb(1920) +
+    golomb(1080) +
+    "0" +
+    golomb(0).repeat(3),
+);
+const reorderPps = hevcNal(34, golomb(0).repeat(2) + "01011");
+const reorderSets = Buffer.concat([vps, reorderSps, reorderPps]);
+const makeIdr = () => hevcNal(19, "10" + golomb(0) + "000" + golomb(2) + "1");
+const makeDelta = (poc: number, sliceType = 1) =>
+  hevcNal(1, "1" + golomb(0) + "000" + golomb(sliceType) + "1" + bits(poc % 16, 4));
+
+describe("shared live HEVC reorder hold", () => {
+  let live: RtcLive;
+  let session: FakeSession;
+  let timing: RtcLiveTimingRecorder;
+  let consumer: ReturnType<RtcLive["attach"]>;
+  let delivered: Buffer[];
+
+  function emit(frame: Buffer, keyframe = false): void {
+    session.emit("mediaData", media(101, frame, keyframe), PortalLinkType.LIVE);
+  }
+
+  function key(withSets = false): void {
+    emit(withSets ? Buffer.concat([reorderSets, makeIdr()]) : makeIdr(), true);
+  }
+
+  function send(...pocs: number[]): void {
+    for (const poc of pocs) emit(makeDelta(poc));
+  }
+
+  function counters() {
+    const { recent, totals } = timing.snapshot();
+    expect(recent[0]).toMatchObject(totals);
+    return totals;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    session = new FakeSession();
+    timing = new RtcLiveTimingRecorder();
+    live = new RtcLive({
+      session: session as unknown as RtcSession,
+      seg: new SegmentCounter(),
+      stationSn: "SYNTH_BASE",
+      channel: 1,
+      accountId: "synthetic",
+      timing,
+    });
+    consumer = live.attach();
+    delivered = [];
+    consumer.on("video", (frame: LiveVideoFrame) => delivered.push(frame.data));
+  });
+
+  afterEach(() => {
+    live.close();
+    vi.useRealTimers();
+  });
+
+  it("delivers ordered pictures synchronously without starting a hold", () => {
+    send(7);
+    key(true);
+    for (const poc of [1, 2, 3, 4]) {
+      send(poc);
+      expect(delivered.at(-1)).toEqual(makeDelta(poc));
+    }
+    expect(counters()).toMatchObject({ holdEvents: 0, maxHoldMs: 0, holdDisabled: 0 });
+  });
+
+  it.each([
+    { first: 24, inversion: [25, 24, 26], recovered: 1 },
+    { first: 18, inversion: [19, 18, 20], recovered: 1 },
+    { first: 4, inversion: [5, 6, 7, 8, 4, 9], recovered: 4 },
+  ])("recovers the inversion beginning with POC $first", ({ first, inversion, recovered }) => {
+    key(true);
+    for (let poc = 1; poc < first; poc++) send(poc);
+    for (const poc of inversion) {
+      send(poc);
+      vi.advanceTimersByTime(50);
+    }
+    expect(delivered.slice(first)).toEqual([...inversion].sort((a, b) => a - b).map((poc) => makeDelta(poc)));
+    expect(counters()).toMatchObject({
+      framesReordered: recovered,
+      holdEvents: 1,
+      maxHeldFrames: recovered,
+      maxHoldMs: 50 * recovered,
+      resyncs: 0,
+    });
+  });
+
+  it("times out without new input, drops late pictures and resumes with an IDR and retained sets", () => {
+    key(true);
+    send(1, 3);
+    vi.advanceTimersByTime(249);
+    expect(consumer.primed).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(consumer.primed).toBe(false);
+    send(1, 2, 4);
+    expect(delivered.slice(1)).toEqual([makeDelta(1)]);
+    key();
+    send(1, 2, 1, 3);
+    expect(delivered.slice(2)).toEqual([
+      Buffer.concat([reorderSets, makeIdr()]),
+      makeDelta(1),
+      makeDelta(2),
+      makeDelta(3),
+    ]);
+    expect(counters()).toMatchObject({ holdTimeouts: 1, resyncs: 1, framesSkippedToResync: 3, lateFramesDropped: 2 });
+  });
+
+  it("drops pending pictures and delivers the IDR that interrupts the hold", () => {
+    key(true);
+    send(1, 3);
+    key();
+    send(1);
+    vi.advanceTimersByTime(250);
+    expect(delivered.slice(1)).toEqual([makeDelta(1), Buffer.concat([reorderSets, makeIdr()]), makeDelta(1)]);
+    expect(counters()).toMatchObject({ holdTimeouts: 0, resyncs: 1, framesSkippedToResync: 1 });
+  });
+
+  it("drains across the POC wrap and drops a duplicate from the preceding POC cycle", () => {
+    key(true);
+    for (let poc = 1; poc < 15; poc++) send(poc);
+    send(16, 15, 14, 17);
+    expect(delivered.slice(15)).toEqual([15, 16, 17].map((poc) => makeDelta(poc)));
+    expect(counters()).toMatchObject({ framesReordered: 1, lateFramesDropped: 1 });
+  });
+
+  it("resyncs when a fifth picture would be held", () => {
+    key(true);
+    send(2, 3, 4, 5, 6);
+    expect(delivered).toHaveLength(1);
+    expect(counters()).toMatchObject({ maxHeldFrames: 4, framesSkippedToResync: 5, resyncs: 1 });
+  });
+
+  it("resyncs when the queued video bytes would exceed the byte cap", () => {
+    key(true);
+    for (const poc of [2, 3]) emit(Buffer.concat([makeDelta(poc), Buffer.alloc(2 * 1024 * 1024, 255)]));
+    expect(delivered).toHaveLength(1);
+    expect(counters()).toMatchObject({ maxHeldFrames: 1, framesSkippedToResync: 2, resyncs: 1 });
+  });
+
+  it("clears the hold timer and buffered pictures on teardown", () => {
+    key(true);
+    const timers = vi.getTimerCount();
+    send(2);
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    consumer.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(250);
+    expect(delivered).toHaveLength(1);
+    expect(counters()).toMatchObject({ holdTimeouts: 0, resyncs: 0 });
+  });
+
+  it("delivers the recovered sequence to active consumers while a paused reader waits for the next IDR", () => {
+    const second = live.attach();
+    const secondFrames: Buffer[] = [];
+    second.on("video", (frame: LiveVideoFrame) => secondFrames.push(frame.data));
+    key(true);
+    second.pause();
+    send(2, 1);
+    expect(delivered.slice(1)).toEqual([makeDelta(1), makeDelta(2)]);
+    second.resume();
+    send(3);
+    expect(secondFrames).toHaveLength(1);
+    key();
+    send(1);
+    expect(secondFrames.slice(1)).toEqual([Buffer.concat([reorderSets, makeIdr()]), makeDelta(1)]);
+  });
+
+  it("flushes the held frames in arrival order and fails open on an invalid slice header", () => {
+    key(true);
+    send(3, 2);
+    const malformed = Buffer.concat([START, Buffer.from([2, 1, 0x80])]);
+    emit(malformed);
+    send(4);
+    expect(delivered.slice(1)).toEqual([makeDelta(3), makeDelta(2), malformed, makeDelta(4)]);
+    vi.advanceTimersByTime(250);
+    expect(counters()).toMatchObject({ holdDisabled: 1, holdDisabledReason: 1, holdTimeouts: 0 });
+  });
+
+  it("disables the hold on a B slice", () => {
+    key(true);
+    emit(makeDelta(2, 0));
+    send(4);
+    expect(delivered.slice(1)).toEqual([makeDelta(2, 0), makeDelta(4)]);
+    expect(counters()).toMatchObject({ holdDisabled: 1, holdDisabledReason: 2, holdEvents: 0 });
+  });
+
+  it("falls back after consecutive GOPs with an unsupported POC cadence", () => {
+    key(true);
+    send(2, 4, 6);
+    vi.advanceTimersByTime(250);
+    key();
+    send(2, 4, 6);
+    vi.advanceTimersByTime(250);
+    send(8);
+    expect(consumer.primed).toBe(false);
+    key();
+    send(2, 4);
+    expect(delivered.slice(-2)).toEqual([makeDelta(2), makeDelta(4)]);
+    expect(counters()).toMatchObject({ holdDisabled: 1, holdDisabledReason: 3, holdTimeouts: 2, resyncs: 2 });
+  });
+});
 
 describe("T9000 live helpers", () => {
   it("builds the start-live frame the portal sends: streamId 1 in the header, chn_list as objects", () => {

@@ -230,21 +230,23 @@ const CHROMA_SUBSAMPLING: Record<number, Size> = {
  * payload cannot be mistaken for a start code, and every syntax element after one is shifted by 8 bits
  * until it is taken back out.
  */
-class RbspReader {
-  private readonly bytes: number[] = [];
+export class RbspReader {
+  private readonly bytes: ArrayLike<number>;
   private bit = 0;
   failed = false;
 
-  constructor(nal: Buffer, headerBytes: number) {
+  constructor(nal: Buffer, headerBytes?: number) {
+    if (headerBytes === undefined) {
+      this.bytes = nal;
+      return;
+    }
+    const bytes: number[] = [];
     for (let i = headerBytes; i < nal.length; i++) {
       const byte = nal[i]!;
-      const escape =
-        byte === 3 &&
-        this.bytes.length >= 2 &&
-        this.bytes[this.bytes.length - 1] === 0 &&
-        this.bytes[this.bytes.length - 2] === 0;
-      if (!escape) this.bytes.push(byte);
+      const escape = byte === 3 && bytes.at(-1) === 0 && bytes.at(-2) === 0;
+      if (!escape) bytes.push(byte);
     }
+    this.bytes = bytes;
   }
 
   /** The next `count` bits as an unsigned integer, most significant first. */
@@ -414,19 +416,8 @@ function h264Geometry(sps: Buffer): CodedGeometry | undefined {
   };
 }
 
-/**
- * Read an H.265 SPS (ITU-T H.265 §7.3.2.2.1) up to its conformance window.
- *
- * The luma dimensions are stated directly, so the work is reaching them: `profile_tier_level` carries a
- * fixed 88-bit base-layer record plus its level byte, followed by a per-sub-layer one of the same shape
- * whose two halves are separately signalled. Its length is the only thing standing between the reader and
- * the geometry.
- */
-function h265Geometry(sps: Buffer): CodedGeometry | undefined {
-  const r = new RbspReader(sps, 2);
-  r.u(4);
-  const maxSubLayersMinus1 = r.u(3);
-  r.u(1);
+/** Consume the base and signalled sub-layer records of an HEVC profile_tier_level. */
+export function skipHevcProfileTierLevel(r: RbspReader, maxSubLayersMinus1: number): void {
   r.u(32);
   r.u(32);
   r.u(24);
@@ -446,6 +437,15 @@ function h265Geometry(sps: Buffer): CodedGeometry | undefined {
     }
     if (levelPresent[i]) r.u(8);
   }
+}
+
+/** Read an H.265 SPS (ITU-T H.265 §7.3.2.2.1) up to its conformance window. */
+function h265Geometry(sps: Buffer): CodedGeometry | undefined {
+  const r = new RbspReader(sps, 2);
+  r.u(4);
+  const maxSubLayersMinus1 = r.u(3);
+  r.u(1);
+  skipHevcProfileTierLevel(r, maxSubLayersMinus1);
   r.ue();
   const chromaFormatIdc = r.ue();
   if (chromaFormatIdc === 3) r.u(1);
