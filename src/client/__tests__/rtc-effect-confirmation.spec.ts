@@ -680,6 +680,31 @@ describe("unsolicited RTC report refresh", () => {
     }
   });
 
+  it("keeps one trailing read for reports received after the sweep information and before its ACK", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const generation = automatic(f);
+    try {
+      const sweep = f.client.refreshRealtimeStates(generation, "cloud_poll");
+      await vi.advanceTimersByTimeAsync(0);
+      f.session.information(0, false);
+      f.session.binary(1);
+      f.session.binary(1);
+      f.session.ack(informationPackets(f.session)[0]!);
+      await sweep;
+      await vi.advanceTimersByTimeAsync(1_499);
+      expect(informationPackets(f.session)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(informationPackets(f.session)).toHaveLength(2);
+      f.session.information(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(informationPackets(f.session)).toHaveLength(2);
+      expect(f.device.light!()!.isOn).toBe(true);
+    } finally {
+      await f.eufy.disconnect();
+    }
+  });
+
   it.each(["closed", "backoff", "paused", "disabled"])("skips reports when %s", async (condition) => {
     vi.useFakeTimers();
     const f = fixture();

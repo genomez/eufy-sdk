@@ -1168,6 +1168,32 @@ describe("generation-owned RTC state refresh", () => {
     await eufy.disconnect();
   });
 
+  it("absorbs a queued report into a sweep and keeps one trailing read for reports arriving during it", async () => {
+    const { eufy, refresh } = fixture({ pollMs: 0 });
+    const client = eufy as any;
+    await client.ensureRealtime();
+    vi.spyOn(client.rtc, "informationRefreshReady").mockReturnValue(true);
+    const pending = Promise.withResolvers<typeof result>();
+    refresh.mockReturnValueOnce(pending.promise);
+    client.scheduleReportRefresh(station);
+    const sweep = client.refreshRealtimeStates(client.realtimeGeneration, "cloud_poll");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    for (let i = 0; i < 4; i++) client.scheduleReportRefresh(station);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    pending.resolve(result);
+    await sweep;
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh).toHaveBeenCalledTimes(3);
+    expect(refresh.mock.calls.at(-1)?.[2]).toBe("report_refresh");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(refresh).toHaveBeenCalledTimes(3);
+    await eufy.disconnect();
+  });
+
   it("links a real facade sweep's cloud join to the read it reuses", async () => {
     const { eufy, refresh } = fixture({ pollMs: 0, rtc: { stateRefreshMs: 30_000 } });
     refresh.mockRestore();

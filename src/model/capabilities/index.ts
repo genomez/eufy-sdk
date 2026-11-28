@@ -19,6 +19,7 @@ import {
   installs,
   memberWrite,
   propertiesOf,
+  readableParameter,
   isWriteOnly,
   readMemberValue,
   scalarSpec,
@@ -1186,10 +1187,12 @@ export { AiDetectType, encodeAiDetectType, decodeAiDetectType, type AiDetectFlag
 function propertyMember(capabilities: readonly Capability[], spec: PropertySpec, ctx: AvailabilityContext) {
   for (const cap of capabilities) {
     const members = BY_CAP.get(cap)?.members;
-    if (!members || !propertiesOf(members, ctx).some((p) => p.name === spec.name && p.paramType === spec.paramType))
-      continue;
+    if (!members) continue;
+    let first: { name: string; member: ValueMember } | undefined;
     for (const [name, m] of Object.entries(members)) {
-      if ("type" in m && (m.property ?? name) === spec.name) return { name, member: m as ValueMember, members };
+      if (!("type" in m) || (m.property ?? name) !== spec.name) continue;
+      first ??= { name, member: m };
+      if (readableParameter(m, ctx)?.paramType === spec.paramType) return { ...first, members };
     }
   }
   return undefined;

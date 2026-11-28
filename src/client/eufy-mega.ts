@@ -27,6 +27,7 @@ import type { StateEvidence } from "../core/state-evidence.js";
  */
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
+import { isDeepStrictEqual } from "node:util";
 import { MegaHttpClient, LoginStatus, SessionExpiredError, type LoginResult } from "../transport/http/mega-client.js";
 import { SecureMqtt, isNotAuthorized, type SecureMqttCredentials } from "../transport/mqtt/secure-mqtt.js";
 import { mqttAppName, mqttScopeFor, type MqttScope } from "../transport/mqtt/topics.js";
@@ -322,6 +323,18 @@ interface StateRefreshResult {
   retiredSession: boolean;
 }
 
+interface StateRefreshReceipt {
+  acquisitionId?: number;
+  sessionGeneration?: number;
+  receivedSequence?: number;
+}
+
+interface AutomaticStateRead {
+  epoch: number;
+  trailing?: RtcReportIdentity | true;
+  promise: ReturnType<EufyMega["refreshDeviceState"]>;
+}
+
 const STATE_REFRESH_PLAYBACK_DEFER_MS = 5_000;
 const STATE_REFRESH_PLAYBACK_DEFERRALS = 12;
 
@@ -450,6 +463,16 @@ export class EufyMega extends EventEmitter {
    * this map must never be what keeps one alive.
    */
   private readonly liveDevices = new Map<string, WeakRef<Device>>();
+  private readonly reusableModels = new WeakMap<
+    Device,
+    {
+      epoch: number;
+      account?: string;
+      revision: number;
+      record: Omit<DeviceRecord, "dpParams"> & { dpParams: RawParams };
+      context: ReadContext;
+    }
+  >();
   /** Shared per-device composite-write ownership across fresh model handles. */
   private readonly parameterWrites = new Map<string, ParameterWrites>();
   /** Every returned model's parent projection, including older references for the same serial. */
@@ -769,13 +792,14 @@ export class EufyMega extends EventEmitter {
       promise?: ReturnType<EufyMega["refreshDeviceState"]>;
     }
   >();
+  private readonly automaticStateReads = new Map<string, AutomaticStateRead>();
   /** One station-state sweep shared by startup and polling within a realtime generation. */
   private stateRefreshSweep?: {
     epoch: number;
     promise: Promise<StateRefreshResult>;
     evidence: StateRefreshSweepEvidence;
   };
-  private readonly stateRefreshAcquisitions = new WeakMap<object, number>();
+  private readonly stateRefreshResults = new WeakMap<object, StateRefreshReceipt>();
   /** Successful observations and finite failures in the current realtime generation. */
   private stateRefreshEvidence = emptyStateRefreshEvidence();
   /** Current timer ownership and bounded retry evidence. */
@@ -1243,7 +1267,8 @@ export class EufyMega extends EventEmitter {
     type PrivacyRow = StationPrivacyReport & { value: string };
     const timedPrivacyReports = new Map<string, PrivacyRow>();
     const untimedPrivacyReports = new Map<string, PrivacyRow>();
-    if (rtcReportParameters(stationSn, frame, this.registry).size) this.scheduleReportRefresh(stationSn);
+    if (rtcReportParameters(stationSn, frame, this.registry).size)
+      this.scheduleReportRefresh(stationSn, false, identity);
     for (const [sn, params] of rtcStateParameters(
       stationSn,
       frame,
@@ -1639,17 +1664,19 @@ export class EufyMega extends EventEmitter {
   }
 
   /** Debounce reports; an active late-effect intent permits one bounded deferral onto the station queue. */
-  private scheduleReportRefresh(stationSn: string, deferred = false): void {
+  private scheduleReportRefresh(stationSn: string, deferred = false, identity?: RtcReportIdentity): void {
     this.rtc.preemptRecordingReads(stationSn);
     const generation = this.realtimeGeneration;
+    if (!generation || !this.automaticInformationAllowed()) return;
+    const active = this.automaticStateReads.get(stationSn);
+    if (active?.epoch === generation.epoch) {
+      // A report that arrives during a read can describe a newer change than that read covers.
+      active.trailing = identity ?? true;
+      return;
+    }
     if (
-      this.opts.autoRealtime === false ||
-      !generation ||
-      generation.epoch !== this.realtimeEpoch ||
-      generation.abort.signal.aborted ||
-      (generation.stateRefreshFailures ?? 0) > 0 ||
-      ((this.stateRefreshSweep || !this.rtc.informationRefreshReady(stationSn)) &&
-        !(this.lateEffects.has(stationSn) && this.rtc.informationRefreshReady(stationSn, true)))
+      (this.stateRefreshSweep || !this.rtc.informationRefreshReady(stationSn)) &&
+      !(this.lateEffects.has(stationSn) && this.rtc.informationRefreshReady(stationSn, true))
     )
       return;
     const pending = this.reportRefreshes.get(stationSn);
@@ -1711,7 +1738,54 @@ export class EufyMega extends EventEmitter {
   }
 
   /** Automatic joiners share one renewal retry and one deadline covering renewal waits and both reads. */
-  private async refreshAutomaticState(
+  private refreshAutomaticState(
+    station: string,
+    generation: RealtimeGeneration,
+    source: StateRefreshTrigger | "report_refresh",
+    timeoutMs = 15_000,
+  ): ReturnType<EufyMega["refreshDeviceState"]> {
+    const pending = this.automaticStateReads.get(station);
+    if (pending?.epoch === generation.epoch) return pending.promise;
+    const report = this.reportRefreshes.get(station);
+    if (report?.timer) {
+      clearTimeout(report.timer);
+      this.reportRefreshes.delete(station);
+    }
+    let receipt: StateRefreshReceipt | undefined;
+    const read: AutomaticStateRead = {
+      epoch: generation.epoch,
+      promise: this.readAutomaticState(station, generation, source, timeoutMs)
+        .then((result) => {
+          receipt = this.stateRefreshResults.get(result);
+          return result;
+        })
+        .finally(() => {
+          if (this.automaticStateReads.get(station) !== read) return;
+          this.automaticStateReads.delete(station);
+          if (this.reportRefreshes.get(station)?.promise === read.promise) this.reportRefreshes.delete(station);
+          const report = read.trailing;
+          if (
+            !report ||
+            (report !== true &&
+              receipt?.sessionGeneration === report.sessionGeneration &&
+              receipt.receivedSequence !== undefined &&
+              receipt.receivedSequence > report.sequence)
+          )
+            return;
+          // Allow the report entry and any sweep to release their ownership before arming one timer.
+          const sweep = this.stateRefreshSweep;
+          void Promise.resolve(sweep?.promise)
+            .catch(() => {})
+            .then(() => {
+              if (generation === this.realtimeGeneration) this.scheduleReportRefresh(station);
+            });
+        }),
+    };
+    this.automaticStateReads.set(station, read);
+    return read.promise;
+  }
+
+  private async readAutomaticState(
     station: string,
     generation: RealtimeGeneration,
     source: StateRefreshTrigger | "report_refresh",
@@ -1858,7 +1932,11 @@ export class EufyMega extends EventEmitter {
         devicesUpdated: updates.size,
         parametersUpdated: parameters,
       };
-      if (acquisitionId !== undefined) this.stateRefreshAcquisitions.set(response, acquisitionId);
+      this.stateRefreshResults.set(response, {
+        acquisitionId,
+        sessionGeneration: result.sessionGeneration,
+        receivedSequence: result.receivedSequence,
+      });
       return response;
     } catch (error) {
       superseded = isRenewalInformationRead(error);
@@ -3113,7 +3191,7 @@ export class EufyMega extends EventEmitter {
    * console.log(dev.getProperty("battery"));
    * ```
    */
-  async getDevice(sn: string): Promise<Device> {
+  async getDevice(sn: string, { reuseModel = false } = {}): Promise<Device> {
     const epoch = this.realtimeEpoch;
     const account = this.mega.auth?.userId;
     const current = () => epoch === this.realtimeEpoch && account === this.mega.auth?.userId;
@@ -3138,6 +3216,24 @@ export class EufyMega extends EventEmitter {
       params: this.withoutCloudPrivacy(sn, rec.params ?? {}),
       dpParams: { ...rec.dpParams, ...advanced },
     };
+    const ctx = { ...context, paramIds: new Set([...context.paramIds, ...Object.keys(advanced).map(Number)]) };
+    if (reuseModel) {
+      // Reuse is opt-in for read-only projections. Every lookup still reconciles a fresh record and
+      // current command context. The live model may have advanced while those reads were pending.
+      const existing = this.liveDevices.get(sn)?.deref();
+      const saved = existing && this.reusableModels.get(existing);
+      if (
+        existing &&
+        saved?.epoch === epoch &&
+        saved.account === account &&
+        saved.revision === existing.projectionRevision &&
+        isDeepStrictEqual(saved.record, reconciled) &&
+        isDeepStrictEqual(saved.context, { ...ctx, readParameter: undefined })
+      ) {
+        existing.markPropertiesRefreshed();
+        return existing;
+      }
+    }
     const dev = Device.fromRecord(sn, reconciled, this.opts.logger);
     dev.applyParams(reconciled.dpParams);
     const cloudParams = this.registry.list().find((record) => record.sn === sn)?.params ?? rec.params;
@@ -3146,7 +3242,6 @@ export class EufyMega extends EventEmitter {
       dev,
       new Map(Object.keys(reconciled.dpParams).map((id) => [Number(id), latestRevisions.get(Number(id)) ?? 0])),
     );
-    const ctx = { ...context, paramIds: new Set([...context.paramIds, ...Object.keys(advanced).map(Number)]) };
     dev.setStationContext(ctx);
     dev.bindActions(
       ctx,
@@ -3192,6 +3287,14 @@ export class EufyMega extends EventEmitter {
     const held = new WeakRef(dev);
     this.liveDevices.set(sn, held);
     this.stationContextDevices.add(held);
+    if (reuseModel)
+      this.reusableModels.set(dev, {
+        epoch,
+        account,
+        revision: dev.projectionRevision,
+        record: reconciled,
+        context: { ...ctx, readParameter: undefined },
+      });
     this.runShadow(() => {
       this.recordStateEvidence(
         sn,
@@ -3508,7 +3611,7 @@ export class EufyMega extends EventEmitter {
             if (epoch !== this.realtimeEpoch || abort.signal.aborted)
               return { refreshed: false, retiredSession: false };
             parameters += result.parametersUpdated;
-            const acquisitionId = this.stateRefreshAcquisitions.get(result);
+            const acquisitionId = this.stateRefreshResults.get(result)?.acquisitionId;
             if (acquisitionId !== undefined && !evidence.acquisitionIds.includes(acquisitionId)) {
               evidence.acquisitionIds.push(acquisitionId);
               if (evidence.acquisitionIds.length > 20) evidence.acquisitionIds.shift();
@@ -5269,6 +5372,7 @@ export class EufyMega extends EventEmitter {
     }
     for (const entry of this.reportRefreshes.values()) clearTimeout(entry.timer);
     this.reportRefreshes.clear();
+    this.automaticStateReads.clear();
     this.lastStateAnnounced.clear();
     const push = this.pushClient;
     this.pushClient = undefined;

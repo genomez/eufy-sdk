@@ -326,6 +326,12 @@ function emptyParameterShape(): ShapeResult {
  * `CloudRecord` via {@link Device.fromRecord}), then feed it param updates.
  */
 export class Device {
+  private projectionVersion = 0;
+
+  /** Changes when the model's host-facing metadata or projected property values may change. */
+  get projectionRevision(): number {
+    return this.projectionVersion;
+  }
   /** Serial number (station/device SN). */
   readonly sn: string;
   /**
@@ -441,6 +447,7 @@ export class Device {
    * since only the re-resolve case would exercise it.
    */
   private resolveInto(resolved: ResolvedDevice): void {
+    this.projectionVersion++;
     this.codec = resolved.codec;
     this.propertyReadContext = {
       ...this.propertyReadContext,
@@ -526,13 +533,17 @@ export class Device {
       this.resolveInto({ ...next, capabilities, properties });
       this.backfillProjections();
     }
+    const paramIds = new Set(this.reportedIds.get(this.namespace));
+    const previousIds = this.propertyReadContext.paramIds;
+    if (paramIds.size !== previousIds?.size || [...paramIds].some((id) => !previousIds.has(id)))
+      this.projectionVersion++;
     this.propertyReadContext = {
       ...this.propertyReadContext,
       ...this.stationContext,
       model: this.recordFacts.model,
       deviceType: this.recordFacts.deviceType,
       category: this.recordFacts.category,
-      paramIds: new Set(this.reportedIds.get(this.namespace)),
+      paramIds,
       homeBaseAttached: this.stationSn !== this.sn,
     };
     if (this.binding) this.rebuildBinding();
@@ -592,6 +603,7 @@ export class Device {
       acceptsCommand: ctx.acceptsCommand,
       channelIsUnambiguous: ctx.channelIsUnambiguous,
     };
+    this.projectionVersion++;
     this.reresolve({});
     for (const [name, stored] of this.state) {
       if (this.specByName.has(name)) continue;
@@ -674,6 +686,7 @@ export class Device {
     this.binding = { ...this.binding, ctx: this.bindingContext({ ...this.binding.ctx, ...ctx }) };
     this.propertyReadContext = this.binding.ctx;
     this.actionMap = buildActions(this.capabilities, this.binding);
+    this.projectionVersion++;
   }
 
   /** Rebuild with the current record facts and existing providers, leaving every stored value untouched. */
@@ -693,6 +706,7 @@ export class Device {
     this.binding = { ...this.binding, ctx };
     this.propertyReadContext = ctx;
     this.actionMap = buildActions(this.capabilities, this.binding);
+    this.projectionVersion++;
   }
 
   /**
@@ -741,6 +755,7 @@ export class Device {
     this.diagnosticReadParamIds = new Set(ctx.paramIds);
     this.propertyRawDp = rawDp;
     this.bound = true;
+    this.projectionVersion++;
   }
 
   /**
@@ -782,13 +797,15 @@ export class Device {
     const classificationChanged =
       (rec.model !== undefined && rec.model !== this.recordFacts.model) ||
       (rec.category !== undefined && rec.category !== this.recordFacts.category);
-    this.recordFacts = {
+    const facts = {
       deviceType: rec.deviceType ?? (classificationChanged ? undefined : this.recordFacts.deviceType),
       model: rec.model ?? this.recordFacts.model,
       category: rec.category ?? this.recordFacts.category,
       name: rec.name ?? this.recordFacts.name,
       parentSn: rec.parentSn ?? this.recordFacts.parentSn,
     };
+    if (!structuralEqual(this.recordFacts, facts)) this.projectionVersion++;
+    this.recordFacts = facts;
     this.model = rec.model ?? this.model;
     this.propertyReadContext = {
       ...this.propertyReadContext,
@@ -1182,12 +1199,24 @@ export class Device {
    * every param) and returns the current snapshot immediately.
    */
   getProperties(): Record<string, PropertyValue> {
+    this.refreshPropertiesIfStale();
+    return Object.fromEntries(this.state);
+  }
+
+  /** Keep read-through freshness active when a caller reuses a property projection. */
+  refreshPropertiesIfStale(): void {
     if (this.refresher && !this.refreshInFlight) {
       let oldest: number | undefined;
       for (const v of this.state.values()) oldest = oldest === undefined ? v.ts : Math.min(oldest, v.ts);
       if (oldest !== undefined && Date.now() - oldest > this.staleAfterMs) this.scheduleRefresh();
     }
-    return Object.fromEntries(this.state);
+  }
+
+  /** Renew the local cache age after a fresh lookup returns the same property snapshot. @internal */
+  markPropertiesRefreshed(ts = Date.now()): void {
+    for (const [name, property] of this.state) {
+      if (property.ts !== ts) this.state.set(name, { ...property, ts });
+    }
   }
 
   /**
@@ -1235,9 +1264,11 @@ export class Device {
     let rawParameters = this.rawParameters.get(this.namespace);
     if (!rawParameters) this.rawParameters.set(this.namespace, (rawParameters = new Map()));
     const changed: string[] = [];
+    let projectionChanged = false;
     for (const [rawKey, rawVal] of Object.entries(params)) {
       const pt = Number(rawKey);
       if (!Number.isFinite(pt)) continue;
+      if (!Object.is(rawParameters.get(pt), rawVal)) projectionChanged = true;
       rawParameters.set(pt, rawVal);
       (this.binding?.ctx.parameterWrites ?? this.parameterWrites).observe(pt, rawVal);
       // Naming precedence: a capability's PropertySpec (curated) → the param dictionary (all
@@ -1256,11 +1287,13 @@ export class Device {
               : String(rawVal);
         const prev = this.state.get(name);
         const changedVal = prev === undefined || !structuralEqual(prev.value, value);
+        if (value !== undefined && prev?.paramType !== pt) projectionChanged = true;
         if (value === undefined) this.state.delete(name);
         else this.state.set(name, { name, paramType: pt, value, ts });
         if (value === undefined ? prev !== undefined : changedVal) changed.push(name);
       }
     }
+    if (projectionChanged || changed.length) this.projectionVersion++;
     if (this.binding && !structuralEqual(writableBefore, writeAvailability(this.capabilities, this.binding.ctx)))
       this.rebuildBinding(true);
     return changed;

@@ -637,19 +637,26 @@ export function resolvedEnum(
  * makes the spec's `kind` `"enum"` rather than the member's stored scalar kind. A throwing gate
  * propagates.
  */
+export function readableParameter(m: ValueMember, ctx?: AvailabilityContext) {
+  if (m.param === undefined || isWriteOnly(m, ctx) || (ctx && m.available && !m.available(ctx))) return undefined;
+  const primaryAvailable = !ctx || !m.readAvailable || m.readAvailable(ctx);
+  const aliases = m.readAliases?.filter((alias) => !ctx || !alias.available || alias.available(ctx));
+  const promoted = primaryAvailable ? undefined : aliases?.[0];
+  if (!primaryAvailable && !promoted) return undefined;
+  return { paramType: promoted?.paramType ?? m.param, promoted, aliases };
+}
+
 export function propertiesOf(members: Members, ctx?: AvailabilityContext): PropertySpec[] {
   return Object.entries(members).flatMap(([name, m]) => {
-    if (!("type" in m) || m.param === undefined || isWriteOnly(m, ctx)) return [];
-    if (ctx && m.available && !m.available(ctx)) return [];
-    const primaryAvailable = !ctx || !m.readAvailable || m.readAvailable(ctx);
-    const aliases = m.readAliases?.filter((alias) => !ctx || !alias.available || alias.available(ctx));
-    const promoted = primaryAvailable ? undefined : aliases?.[0];
-    if (!primaryAvailable && !promoted) return [];
+    if (!("type" in m)) return [];
+    const read = readableParameter(m, ctx);
+    if (!read) return [];
+    const { paramType, promoted, aliases } = read;
     const { values: enumValues, dynamic } = resolvedEnum(m, ctx);
     return [
       {
         name: m.property ?? name,
-        paramType: promoted?.paramType ?? m.param,
+        paramType,
         type: m.type,
         kind: dynamic ? "enum" : m.kind,
         unit: m.unit,

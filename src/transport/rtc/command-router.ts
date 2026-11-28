@@ -498,10 +498,19 @@ export class RtcCommandRouter {
   private readonly informationOwners = new WeakMap<InformationRefreshResult, StationSession>();
   private readonly shadowReads = new WeakMap<
     StationSession,
-    { readGeneration: number; readIssuedAtMonotonicMs: number }
+    {
+      readGeneration: number;
+      readIssuedAtMonotonicMs: number;
+      receive: (
+        frame: PortalResponse | undefined,
+        linkType: number,
+        receivedAtMs: number,
+        currentAtArrival: boolean,
+        sequence?: number,
+      ) => void;
+    }
   >();
   private readonly informationReceiptTimes = new WeakMap<object, number>();
-  private readonly wireReceiptTimes = new WeakMap<Buffer, number>();
   private readonly recordingReads = new Map<string, AbortController>();
   /** Distinct event-table row shapes already logged; bounded so a long run logs at most a few lines. */
   private readonly loggedEventRowShapes = new Set<string>();
@@ -3072,7 +3081,6 @@ export class RtcCommandRouter {
         }
         if (this.shadowReads.get(st)?.readGeneration === attempt) this.shadowReads.delete(st);
         clearTimeout(timer);
-        st.session.off("commandData", onData);
         st.session.off("close", onClose);
         st.session.off("error", onError);
         signal.removeEventListener("abort", onAbort);
@@ -3092,10 +3100,15 @@ export class RtcCommandRouter {
             informationReceivedAtMs: informationReceivedAtMs ?? undefined,
           });
       };
-      const onData = (bytes: Buffer, linkType: number) => {
+      const receive = (
+        frame: PortalResponse | undefined,
+        linkType: number,
+        receivedAtMs: number,
+        isCurrent: boolean,
+        sequence?: number,
+      ) => {
         if (signal.aborted || !st.session.isConnected) return;
         receivedFrames++;
-        const frame = parsePortalPacket(bytes, linkType);
         if (!frame) {
           invalidPortalFrames++;
           return;
@@ -3114,12 +3127,12 @@ export class RtcCommandRouter {
           }
           acknowledged = true;
           ackElapsedMs ??= Math.max(0, Date.now() - startedAtMs);
-        } else if ((linkType === 1 || linkType === 3) && frame.isResponse === 0 && informationPayload(frame.data)) {
+        } else if (sequence !== undefined) {
           informationFrames++;
           information = frame;
-          receivedSequence = this.receivedIdentity(bytes).sequence;
-          informationReceivedAtMs ??= this.wireReceiptTimes.get(bytes) ?? Date.now();
-          currentAtArrival ??= [...this.sessions.values()].includes(st);
+          receivedSequence = sequence;
+          informationReceivedAtMs ??= receivedAtMs;
+          currentAtArrival ??= isCurrent;
           st.lastInformationReceivedAtMs = informationReceivedAtMs;
           informationElapsedMs ??= Math.max(0, Date.now() - startedAtMs);
         } else if (frame.isResponse === 1) {
@@ -3138,7 +3151,6 @@ export class RtcCommandRouter {
         () => finish(new Error("RTC information response timed out"), "timeout"),
         Math.min(8_000, this.deps.ackTimeoutMs ?? 8_000),
       );
-      st.session.on("commandData", onData);
       st.session.on("close", onClose);
       st.session.on("error", onError);
       signal.addEventListener("abort", onAbort, { once: true });
@@ -3155,7 +3167,7 @@ export class RtcCommandRouter {
         });
         sentAtMs = Date.now();
         sentAtMonotonicMs = performance.now();
-        this.shadowReads.set(st, { readGeneration: attempt, readIssuedAtMonotonicMs: sentAtMonotonicMs });
+        this.shadowReads.set(st, { readGeneration: attempt, readIssuedAtMonotonicMs: sentAtMonotonicMs, receive });
         attempted = true;
         if (transmission) transmission.attempted = true;
         if (!st.session.sendCommand(packet)) finish(new Error("RTC information send failed"), "send_failed");
@@ -3593,21 +3605,36 @@ export class RtcCommandRouter {
       this.touch(sn, created);
     };
     const onData = (bytes: Buffer, linkType: number) => {
-      if (this.sessions.get(sn) !== created || !session.isConnected) return;
+      const current = this.sessions.get(sn) === created;
+      const read = this.shadowReads.get(created);
+      if ((!current && !read) || !session.isConnected) return;
       this.receivedMessages.delete(bytes);
-      this.wireReceiptTimes.set(bytes, Date.now());
+      const receivedAtMs = Date.now();
       const frame = parsePortalPacket(bytes, linkType);
-      if (frame) {
+      const information =
+        frame?.commandId === 1103 && frame.isResponse === 0 && informationPayload(frame.data) !== undefined;
+      let identity: ReturnType<RtcCommandRouter["receivedIdentity"]> | undefined;
+      if (frame && current) {
         this.eventTableObservers.get(session)?.(bytes.length, frame);
-        if (this.isEventTableReply(created, frame)) return;
-        this.informationReceiptTimes.set(frame, this.wireReceiptTimes.get(bytes)!);
-        this.deps.onFrame?.(sn, frame, {
-          sessionGeneration: created.generation,
-          ...this.receivedIdentity(bytes),
-          ...(frame.commandId === 1103 && frame.isResponse === 0 && informationPayload(frame.data)
-            ? this.shadowReads.get(created)
-            : undefined),
-        });
+        if (!this.isEventTableReply(created, frame)) {
+          this.informationReceiptTimes.set(frame, receivedAtMs);
+          identity = this.receivedIdentity(bytes);
+          this.deps.onFrame?.(sn, frame, {
+            sessionGeneration: created.generation,
+            ...identity,
+            ...(information && read
+              ? { readGeneration: read.readGeneration, readIssuedAtMonotonicMs: read.readIssuedAtMonotonicMs }
+              : undefined),
+          });
+        }
+      }
+      // Complete an exchange only after the standing handler has applied the report.
+      if (read && this.shadowReads.get(created) === read) {
+        const sequence =
+          information && (linkType === 1 || linkType === 3)
+            ? (identity ?? this.receivedIdentity(bytes)).sequence
+            : undefined;
+        read.receive(frame, linkType, receivedAtMs, current, sequence);
       }
     };
     const onConnected = () => {

@@ -70,13 +70,13 @@ export function rtcStateParameters(
   observe?: (owner: string, id: number, raw: string, normalized: string, privacy?: StationPrivacyReport) => void,
 ): Map<string, Record<number, string>> {
   const updates = new Map<string, Record<number, string>>();
+  const qualified = statePayload(frame);
+  const payload = qualified ?? flatPrivacyPayload(frame);
+  if (!payload) return updates;
   const devices = registry.list();
   const station = devices.find((device) => device.sn === stationSn);
   if (!station || !RtcCommandRouter.claimsDevice(station)) return updates;
   const owners = new Set(devices.filter((device) => stationOf(device) === stationSn).map((device) => device.sn));
-  const qualified = statePayload(frame);
-  const payload = qualified ?? flatPrivacyPayload(frame);
-  if (!payload) return updates;
   const periodic = frame.commandId === 1103 && frame.channel === 255;
   for (const key of ["params", "db_bypass_str"] as const) {
     if (!Array.isArray(payload[key])) continue;

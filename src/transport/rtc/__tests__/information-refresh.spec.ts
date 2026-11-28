@@ -119,6 +119,7 @@ describe("RTC information refresh", () => {
       session.emit("commandData", info(), 3);
       const result = await work;
       const observed = seen.find(([, frame]) => frame.commandId === 1103 && frame.isResponse === 0)!;
+      expect(result.frame).toBe(observed[1]);
       expect(observed[2]).toMatchObject({
         sessionGeneration: result.sessionGeneration,
         sequence: result.receivedSequence,
@@ -133,6 +134,23 @@ describe("RTC information refresh", () => {
       session.close();
       session.emit("commandData", info(), 3);
       expect(seen).toHaveLength(before);
+    } finally {
+      router.close();
+    }
+  });
+
+  it("cannot complete a replacement read with late data from the old session", async () => {
+    const { router, session, sessions } = await prepared();
+    try {
+      session.close();
+      const pending = router.refreshInformation(SN);
+      await pause();
+      const current = sessions[1]!;
+      current.ack(current.sent[0]!);
+      session.emit("commandData", info(), 3);
+      expect(router.getReadDiagnostics().recent).toHaveLength(0);
+      current.emit("commandData", info(), 3);
+      await expect(pending).resolves.toMatchObject({ sessionGeneration: 2, currentAtArrival: true });
     } finally {
       router.close();
     }
