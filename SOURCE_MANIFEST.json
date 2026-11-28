@@ -375,6 +375,10 @@
       "bytes": 22666,
       "sha256": "4a0e72da97031940d4f644d3a92d7df6a55d926629385f30a921916b3a896673"
     },
+    "src/client/__tests__/device-model-reuse.spec.ts": {
+      "bytes": 3651,
+      "sha256": "7d6b68406998842a2a48e59285baac83c8ab9d372c65abef7a922639a0c02f54"
+    },
     "src/client/__tests__/device-registry.spec.ts": {
       "bytes": 29107,
       "sha256": "209f01e1ea4b7a73767ce2fca579739f63f402fe5ac15e65abc70f24344cc38a"
@@ -822,6 +826,10 @@
     "src/model/__tests__/parameter-writes.spec.ts": {
       "bytes": 10920,
       "sha256": "1f0f9f6bbfcdc679966376a3f1de6a53ffa101e1b28a47161042e2995ef47d83"
+    },
+    "src/model/__tests__/projection-revision.spec.ts": {
+      "bytes": 4326,
+      "sha256": "90c70fb2f97032078b1618b17cce5388a67a1083e4131665f6982d4e133e029e"
     },
     "src/model/__tests__/property-announcements.spec.ts": {
       "bytes": 6930,
