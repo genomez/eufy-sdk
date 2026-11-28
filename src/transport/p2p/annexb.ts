@@ -231,22 +231,30 @@ const CHROMA_SUBSAMPLING: Record<number, Size> = {
  * until it is taken back out.
  */
 export class RbspReader {
-  private readonly bytes: ArrayLike<number>;
+  private readonly bytes: Buffer;
   private bit = 0;
   failed = false;
 
-  constructor(nal: Buffer, headerBytes?: number) {
+  /** An encoded NAL can be restricted to the first `maxBytes` bytes, including its header. */
+  constructor(nal: Buffer, headerBytes?: number, maxBytes = nal.length) {
     if (headerBytes === undefined) {
       this.bytes = nal;
       return;
     }
-    const bytes: number[] = [];
-    for (let i = headerBytes; i < nal.length; i++) {
+    const end = Math.min(nal.length, maxBytes);
+    const bytes = Buffer.allocUnsafe(Math.max(0, end - headerBytes));
+    let zeros = 0;
+    let length = 0;
+    for (let i = headerBytes; i < end; i++) {
       const byte = nal[i]!;
-      const escape = byte === 3 && bytes.at(-1) === 0 && bytes.at(-2) === 0;
-      if (!escape) bytes.push(byte);
+      if (byte === 3 && zeros === 2 && i + 1 < nal.length && nal[i + 1]! <= 3) {
+        zeros = 0;
+        continue;
+      }
+      bytes[length++] = byte;
+      zeros = byte === 0 ? zeros + 1 : 0;
     }
-    this.bytes = bytes;
+    this.bytes = bytes.subarray(0, length);
   }
 
   /** The next `count` bits as an unsigned integer, most significant first. */

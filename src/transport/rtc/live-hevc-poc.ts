@@ -16,26 +16,8 @@ interface Pps {
 type Picture =
   { kind: "idr" | "p"; ppsId: number; pocBits: number; lsb: number } | { kind: "none" | "invalid" | "unsupported" };
 
-/** Decode only the header prefix, tracking escape bytes in the encoded stream. */
-function headerReader(nal: Buffer, maxBytes = 32): RbspReader {
-  const end = Math.min(nal.length, maxBytes);
-  const rbsp = Buffer.allocUnsafe(end - 2);
-  let zeros = 0;
-  let length = 0;
-  for (let i = 2; i < end; i++) {
-    const byte = nal[i]!;
-    if (byte === 3 && zeros === 2 && i + 1 < nal.length && nal[i + 1]! <= 3) {
-      zeros = 0;
-      continue;
-    }
-    rbsp[length++] = byte;
-    zeros = byte === 0 ? zeros + 1 : 0;
-  }
-  return new RbspReader(rbsp.subarray(0, length));
-}
-
 function readSps(nal: Buffer): Sps | undefined {
-  const r = headerReader(nal, 256);
+  const r = new RbspReader(nal, 2, 256);
   r.u(4);
   const subLayers = r.u(3);
   r.u(1);
@@ -55,7 +37,7 @@ function readSps(nal: Buffer): Sps | undefined {
 }
 
 function readPps(nal: Buffer): Pps | undefined {
-  const r = headerReader(nal);
+  const r = new RbspReader(nal, 2, 32);
   const id = r.ue();
   const spsId = r.ue();
   r.u(1);
@@ -64,7 +46,7 @@ function readPps(nal: Buffer): Pps | undefined {
   if (!r.failed && id <= 63 && spsId <= 15) return { id, spsId, outputFlag, extraBits };
 }
 
-/** Read the first slice header in an Annex-B access unit for the single-layer IDR + trailing P profile. */
+/** Read the first slice of a single-layer IDR or TRAIL_R P picture. TRAIL_N and non-IDR I pictures are unsupported. */
 export class LiveHevcPoc {
   private readonly sps = new Map<number, Sps>();
   private readonly pps = new Map<number, Pps>();
@@ -89,7 +71,7 @@ export class LiveHevcPoc {
         const idr = type === 19 || type === 20;
         if (!anchored && !idr && picture.kind === "none") continue;
         if (!idr && type !== 1) return { kind: "unsupported" };
-        const r = headerReader(nal);
+        const r = new RbspReader(nal, 2, 32);
         const first = r.u(1) === 1;
         if (r.failed) return { kind: "invalid" };
         if (!first && picture.kind === (idr ? "idr" : "p")) continue;

@@ -21,6 +21,7 @@ const reorderStats = {
   resyncs: 0,
   framesSkippedToResync: 0,
   lateFramesDropped: 0,
+  outOfWindowFramesDropped: 0,
   holdDisabled: 0,
   holdDisabledReason: 0,
 };

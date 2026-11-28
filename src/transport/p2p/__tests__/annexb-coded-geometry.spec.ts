@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { codedGeometry, extractParamSets, type ParamSets } from "../annexb.js";
+import { codedGeometry, extractParamSets, RbspReader, type ParamSets } from "../annexb.js";
 import { CHROMA_BRANCH_PROFILES, H264, H265, h264Sps, h265Sps, unit } from "./live-source-fixtures.js";
 
 /**
@@ -13,6 +13,13 @@ import { CHROMA_BRANCH_PROFILES, H264, H265, h264Sps, h265Sps, unit } from "./li
  * consistently wrong by exactly that much and never notice.
  */
 const setsOf = (...nals: readonly (readonly number[])[]): ParamSets => extractParamSets(unit(...nals))!;
+
+it("preserves a literal 0x03 after an escaped zero in an RBSP", () => {
+  const r = new RbspReader(Buffer.from([0x67, 0, 0, 3, 0, 3, 0x80]), 1);
+  expect(r.u(24)).toBe(0);
+  expect(r.u(16)).toBe(0x0380);
+  expect(r.failed).toBe(false);
+});
 
 describe("codedGeometry — H.264", () => {
   it("reads a geometry that needs no crop", () => {

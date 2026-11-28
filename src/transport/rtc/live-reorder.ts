@@ -1,11 +1,11 @@
 import { LiveHevcPoc } from "./live-hevc-poc.js";
 import type { RtcLiveReorderMetric } from "./live-timing.js";
 
-const MAX_HELD_FRAMES = 4;
-const MAX_HELD_BYTES = 4 * 1024 * 1024;
-const MAX_HOLD_MS = 250;
+const MAX_HELD_FRAMES = 8;
+const MAX_HELD_BYTES = 8 * 1024 * 1024;
+const MAX_HOLD_MS = 500;
 
-const DisableReason = { invalidHeader: 1, unsupportedPicture: 2, repeatedGaps: 3 } as const;
+const DisableReason = { invalidHeader: 1, unsupportedPicture: 2, repeatedGaps: 3, unqualifiedCadence: 4 } as const;
 
 interface ReorderOptions<T> {
   deliver: (frame: T) => void;
@@ -14,7 +14,7 @@ interface ReorderOptions<T> {
   now?: () => number;
 }
 
-/** Recover bounded POC inversions before live video fans out to independent consumers. */
+/** Recover bounded POC inversions. Access units without pictures pass through even during a hold. */
 export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
   private readonly parser = new LiveHevcPoc();
   private readonly held = new Map<number, T>();
@@ -25,6 +25,7 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
   private heldBytes = 0;
   private expected = 1;
   private order?: { ppsId: number; modulus: number };
+  private unitStep = false;
   private failedHolds = 0;
   private waitingForIdr = false;
   private disabled = false;
@@ -37,7 +38,7 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
 
   push(nals: readonly Buffer[], frame: T): void {
     if (this.stopped) return;
-    if (this.timer && this.now() - this.heldSince >= MAX_HOLD_MS) this.resync(true);
+    if (this.timer && this.now() - this.heldSince >= MAX_HOLD_MS) this.failHold(true);
     if (this.disabled) {
       this.passThrough(frame);
       return;
@@ -50,15 +51,26 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
       return;
     }
     if (picture.kind === "idr") {
-      if (this.held.size) this.resync(false);
+      if (this.held.size) this.failHold(false);
+      if (this.disabled) {
+        this.passThrough(frame);
+        return;
+      }
+      if (!this.waitingForIdr) this.failedHolds = 0;
+      const modulus = 2 ** picture.pocBits;
+      if (this.order?.ppsId !== picture.ppsId || this.order.modulus !== modulus) this.unitStep = false;
       this.waitingForIdr = false;
       this.expected = 1;
-      this.order = { ppsId: picture.ppsId, modulus: 2 ** picture.pocBits };
+      this.order = { ppsId: picture.ppsId, modulus };
       this.options.deliver(frame);
       return;
     }
     if (picture.kind !== "p" || !this.order) {
       this.options.deliver(frame);
+      return;
+    }
+    if (this.waitingForIdr) {
+      this.record("framesSkippedToResync");
       return;
     }
     const { modulus, ppsId } = this.order;
@@ -75,12 +87,13 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
     const poc = msb + picture.lsb;
     if (poc < this.expected || this.held.has(poc)) {
       this.record("lateFramesDropped");
-    } else if (this.waitingForIdr) {
-      this.record("framesSkippedToResync");
+    } else if (poc - this.expected > MAX_HELD_FRAMES) {
+      this.record("outOfWindowFramesDropped");
     } else if (poc === this.expected) {
       this.expected++;
       this.options.deliver(frame);
       this.drain();
+      if (this.expected >= 3) this.unitStep = true;
     } else {
       this.hold(poc, frame);
     }
@@ -101,20 +114,19 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
     this.options.deliver(frame);
   }
 
+  /** Each POC in the eight-picture forward window occupies at most one slot. */
   private hold(poc: number, frame: T): void {
-    if (!this.timer) {
-      this.heldSince = this.now();
-      this.record("holdEvents");
-    }
-    if (this.held.size >= MAX_HELD_FRAMES || this.heldBytes + frame.data.length > MAX_HELD_BYTES) {
-      this.resync(false, 1);
+    if (this.heldBytes + frame.data.length > MAX_HELD_BYTES) {
+      this.failHold(false, frame);
       return;
     }
     this.held.set(poc, frame);
     this.heldBytes += frame.data.length;
     this.record("maxHeldFrames", this.held.size);
     if (!this.timer) {
-      this.timer = setTimeout(() => this.resync(true), MAX_HOLD_MS);
+      this.heldSince = this.now();
+      this.record("holdEvents");
+      this.timer = setTimeout(() => this.failHold(true), MAX_HOLD_MS);
       this.timer.unref?.();
     }
   }
@@ -144,10 +156,16 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
     this.heldBytes = 0;
   }
 
-  private resync(timeout: boolean, extraSkipped = 0): void {
+  /** A gap before the first contiguous POC 1 and 2 can be a legal cadence. */
+  private failHold(timeout: boolean, overflow?: T): void {
     if (timeout) this.record("holdTimeouts");
+    if (!this.unitStep) {
+      this.disable(DisableReason.unqualifiedCadence);
+      if (overflow) this.passThrough(overflow);
+      return;
+    }
     this.record("resyncs");
-    this.record("framesSkippedToResync", this.held.size + extraSkipped);
+    this.record("framesSkippedToResync", this.held.size + Number(overflow !== undefined));
     this.clearHold();
     this.waitingForIdr = true;
     this.options.rearm();
