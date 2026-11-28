@@ -88,7 +88,9 @@ export class RtcLiveReorder<T extends { data: Buffer; keyframe: boolean }> {
     if (poc < this.expected || this.held.has(poc)) {
       this.record("lateFramesDropped");
     } else if (poc - this.expected > MAX_HELD_FRAMES) {
-      this.record("outOfWindowFramesDropped");
+      // Before POC 1 and 2 qualify the cadence, a far jump suggests a non-unit step: fall back, don't drop.
+      if (!this.unitStep) this.failHold(false, frame);
+      else this.record("outOfWindowFramesDropped");
     } else if (poc === this.expected) {
       this.expected++;
       this.options.deliver(frame);

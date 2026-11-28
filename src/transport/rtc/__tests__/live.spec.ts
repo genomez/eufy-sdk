@@ -350,6 +350,15 @@ describe("shared live HEVC reorder hold", () => {
     expect(counters()).toMatchObject({ holdDisabled: 1, holdDisabledReason: 4, holdTimeouts: 1, resyncs: 0 });
   });
 
+  it("falls back without dropping when an unqualified cadence jumps past the window", () => {
+    const pocs = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20];
+    key(true);
+    send(...pocs);
+    expect(delivered.slice(1)).toEqual(pocs.map((poc) => makeDelta(poc)));
+    expect(counters()).toMatchObject({ holdDisabled: 1, holdDisabledReason: 4, holdTimeouts: 0, resyncs: 0 });
+    expect(counters().outOfWindowFramesDropped ?? 0).toBe(0);
+  });
+
   it("clears the failed-hold count after a clean GOP", () => {
     key(true);
     send(1, 2, 4);

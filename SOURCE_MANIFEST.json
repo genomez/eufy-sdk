@@ -2212,8 +2212,8 @@
       "sha256": "b2c5a61a5e5db0792956e81d76a76036782505fd1ca75edb6ea2353515c2eb2c"
     },
     "src/transport/rtc/__tests__/live.spec.ts": {
-      "bytes": 31602,
-      "sha256": "cbc911116ccfe9921999efbbc5742e52a7e39232328a3c25291c54ed62e5ea34"
+      "bytes": 32040,
+      "sha256": "8e6f6b6cd77a5018d074923f6b43c0dafca03fc22e270ea8a964c2a05522bbe2"
     },
     "src/transport/rtc/__tests__/media-body.spec.ts": {
       "bytes": 13418,
@@ -2432,8 +2432,8 @@
       "sha256": "80ee587389199c20aadef653be0e72fa721d2ad37752885ea79159fd8e6c3855"
     },
     "src/transport/rtc/live-reorder.ts": {
-      "bytes": 6146,
-      "sha256": "604f6093fac889f292d8ef2f8596252bf1f090fd4708afbca224ee46b5020863"
+      "bytes": 6315,
+      "sha256": "8c66b9bfca564cefd98f538a29e3232be1dc4c1f475a9dece39df52e6b4ad0f4"
     },
     "src/transport/rtc/live-timing.ts": {
       "bytes": 3557,
