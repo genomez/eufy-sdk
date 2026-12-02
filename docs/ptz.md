@@ -35,8 +35,8 @@ _current_ zoom level at rest; observe changes via the `ptzNotify` event instead.
 ## Presets
 
 A **preset** is a stored camera position (a slot the camera can snap back to). All preset operations
-live under the `preset()` sub-API. Like `zoom`, it is present only where a preset wire is confirmed for the
-model (it is `undefined` on a T8426, for example), so call it with `?.`:
+live under the `preset()` sub-API on models that support presets. T8426 is assumed to use the T8425
+preset envelope pending a live check. Use `?.` when the model is unknown.
 
 ```ts
 const preset = ptz.preset?.();
