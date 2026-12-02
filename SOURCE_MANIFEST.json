@@ -284,8 +284,8 @@
       "sha256": "3ca20c2a06b99cc53b15896986c20567d02ff374cdb6decc4c5d95421ab94e44"
     },
     "src/__tests__/ptz-wire.spec.ts": {
-      "bytes": 7475,
-      "sha256": "009d09de611a683842a5e91bc632b01aa0534455402380bf927d7285b4bfa6f3"
+      "bytes": 8075,
+      "sha256": "613c2ae734cb42b66e0ebc28791b0be7fb324e6d156ba8ada71f519e9c852e62"
     },
     "src/__tests__/push.spec.ts": {
       "bytes": 4279,
@@ -1180,8 +1180,8 @@
       "sha256": "963e1c8bb9c1567b1d261eac9ee885dba4a75c000407a3fd3041b882a881ee16"
     },
     "src/model/capabilities/ptz.ts": {
-      "bytes": 28445,
-      "sha256": "11f3fa0aff47431c0327d08a91428ceb21268987c19fd68ff813bad02d0429fc"
+      "bytes": 28105,
+      "sha256": "654a18f45c257cafce6278700323b0c6d5114266081985067b43ac42af65919c"
     },
     "src/model/capabilities/rtsp.ts": {
       "bytes": 18786,

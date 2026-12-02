@@ -178,11 +178,6 @@ function hasZoomEvidence(ctx: CommandContext): boolean {
   return ZOOM_EVIDENCE_PARAMS.some((p) => ctx.paramIds.has(p)) || (!!ctx.model && ZOOM_MODEL_HINT.test(ctx.model));
 }
 
-/** T8426 rotation is supported; its preset command envelope is unconfirmed. */
-function hasPresetWire(ctx: CommandContext): boolean {
-  return ctx.deviceType !== DeviceType.FLOODLIGHT_CAMERA_8426;
-}
-
 /**
  * Pan-tilt rotate as a transport-neutral {@link Command}. CONFIRMED wire command (captured on
  * T8425 ch3 during live-view): `{"commandType":6030,"data":{"cmd_type":1,"rotate_type":1..4,
@@ -437,31 +432,27 @@ export const PTZ_MEMBERS = {
    *
    * `answers` because calling it performs nothing: it hands back the namespace the verbs live on. Offering
    * it as a control would produce one that returns an object and does nothing.
-   * Absent on T8426: rotation is supported, but no preset wire is confirmed for that model.
+   * T8426 is assumed to use the T8425 preset envelope pending a live check.
    */
   preset: {
-    ...method(
-      ({ ctx, sink, media }) => {
-        const p: PtzPresetActions = {
-          goto: (id: number) => sink.dispatch(gotoPresetCommand(id, ctx)),
-          preview: (id: number) => sink.dispatch(previewPresetCommand(id, ctx)),
-          save: async (id: number) => {
-            for (const cmd of savePresetCommand(id, ctx)) await sink.dispatch(cmd);
-          },
-          setDefault: (id: number) => sink.dispatch(setDefaultPositionCommand(id, ctx)),
-          delete: (id: number) => sink.dispatch(deletePresetCommand(id, ctx)),
-        };
-        if (media?.p2pControlQuery) {
-          p.list = async (opts) =>
-            parsePresetPoints(await media.p2pControlQuery!(PTZ_CMD.PTZ_PRESET_QUERY, { value: 0 }, opts));
-          p.image = async (id, opts) =>
-            parsePresetImage(await media.p2pControlQuery!(PTZ_CMD.PTZ_PRESET_PIC, { value: id }, opts));
-        }
-        return actionNamespace(p);
-      },
-      "The preset sub-API: goto/preview/save/setDefault/delete, plus list/image when bound.",
-      hasPresetWire,
-    ),
+    ...method(({ ctx, sink, media }) => {
+      const p: PtzPresetActions = {
+        goto: (id: number) => sink.dispatch(gotoPresetCommand(id, ctx)),
+        preview: (id: number) => sink.dispatch(previewPresetCommand(id, ctx)),
+        save: async (id: number) => {
+          for (const cmd of savePresetCommand(id, ctx)) await sink.dispatch(cmd);
+        },
+        setDefault: (id: number) => sink.dispatch(setDefaultPositionCommand(id, ctx)),
+        delete: (id: number) => sink.dispatch(deletePresetCommand(id, ctx)),
+      };
+      if (media?.p2pControlQuery) {
+        p.list = async (opts) =>
+          parsePresetPoints(await media.p2pControlQuery!(PTZ_CMD.PTZ_PRESET_QUERY, { value: 0 }, opts));
+        p.image = async (id, opts) =>
+          parsePresetImage(await media.p2pControlQuery!(PTZ_CMD.PTZ_PRESET_PIC, { value: id }, opts));
+      }
+      return actionNamespace(p);
+    }, "The preset sub-API: goto/preview/save/setDefault/delete, plus list/image when bound."),
     answers: true,
   },
 } as const satisfies Members;
@@ -483,7 +474,6 @@ export const PTZ: CapabilityModule = {
     if (action === "rotate" && isDirection(value)) return rotateCommand(value, ctx);
     if (typeof value === "number") {
       if (action === "zoom") return hasZoomEvidence(ctx) ? zoomCommand(value, ctx) : undefined;
-      if (!hasPresetWire(ctx)) return undefined;
       if (action === "gotoPreset") return gotoPresetCommand(value, ctx);
       if (action === "previewPreset") return previewPresetCommand(value, ctx);
       if (action === "deletePreset") return deletePresetCommand(value, ctx);

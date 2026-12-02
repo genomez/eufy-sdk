@@ -4,7 +4,6 @@ import { buildCommand } from "../model/capabilities/index.js";
 import { bind } from "../model/capabilities/__tests__/bind.js";
 import { rotateCommand, type PtzActions, type PtzDirection } from "../model/capabilities/ptz.js";
 import type { CommandContext } from "../model/capabilities/types.js";
-import type { MediaProvider } from "../core/contracts.js";
 import {
   connectedSession,
   routerWithSession,
@@ -63,13 +62,17 @@ describe.each(models)("$model type $deviceType PTZ", (device) => {
     expect(Device.fromRecord(DEVICE_SN, { deviceType: device.deviceType }).has("ptz")).toBe(true);
   });
 
-  it("publishes preset movement only when its wire is supported", () => {
+  it("advertises preset movement and bound list queries without sending a frame", () => {
+    const f = wire(device);
     const dev = Device.fromRecord(DEVICE_SN, { model: device.model, deviceType: device.deviceType });
-    dev.bindActions(context(device), { dispatch: async () => {} });
+    const dispatch = vi.fn(async () => {});
+    dev.bindActions(context(device), { dispatch }, f.router.mediaProviderFor(DEVICE_SN));
     const ptz = dev.describe().details.find((detail) => detail.accessor === "ptz")!;
-    const actions = [...ptz.actions.map((action) => action.name), ...ptz.undescribedActions];
-    expect(actions).toContain("left");
-    expect(actions.includes("preset.preview")).toBe(device.deviceType !== 87);
+    expect(ptz.actions.map(({ name }) => name)).toContain("left");
+    expect(ptz.undescribedActions).toEqual(expect.arrayContaining(["preset.list", "preset.preview"]));
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(f.level1).not.toHaveBeenCalled();
+    expect(f.level2).not.toHaveBeenCalled();
   });
 
   it.each(directions)("sends byte-exact %s JSON on the resolved device channel", async (direction, code) => {
@@ -93,65 +96,79 @@ describe.each(models)("$model type $deviceType PTZ", (device) => {
     expect(sent).toEqual([command]);
   });
 
-  if (device.deviceType !== 87) {
-    it("preserves all preset command payloads, including the distinct preview motion command", async () => {
-      const f = wire(device);
-      const { acts, sent } = bind<PtzActions>("ptz", context(device));
-      const preset = acts.preset!();
-      await preset.preview(2);
-      await preset.goto(2);
-      await preset.save(2);
-      await preset.delete(2);
-      await preset.setDefault(2);
-      expect(sent).toEqual([
-        { kind: "set-json", param: 6035, data: { value: 2 }, channel: device.channel },
-        { kind: "set-json", param: 6032, data: { settingstate: 0, value: 2 }, channel: device.channel },
-        { kind: "set-json", param: 6097, data: { value: 2 }, channel: device.channel },
-        { kind: "set-json", param: 6032, data: { settingstate: 0, value: 2 }, channel: device.channel },
-        { kind: "set-json", param: 6033, data: { value: 2 }, channel: device.channel },
-        { kind: "set-payload", cmd: 6242, payload: { index: 2, settingstate: 0 }, channel: device.channel },
-      ]);
-      const expected = [
-        '{"commandType":6035,"data":{"value":2}}',
-        '{"commandType":6032,"data":{"settingstate":0,"value":2}}',
-        '{"commandType":6097,"data":{"value":2}}',
-        '{"commandType":6032,"data":{"settingstate":0,"value":2}}',
-        '{"commandType":6033,"data":{"value":2}}',
-      ];
-      for (const command of sent.slice(0, 5)) await f.router.dispatchCommand(DEVICE_SN, command);
-      const payloads = device.attached
-        ? f.level2.mock.calls.map((call) => call[0])
-        : f.level1.mock.calls.map((call) => call[1]);
-      expect(payloads).toEqual(expected);
-    });
+  it("preserves all preset command payloads, including the distinct preview motion command", async () => {
+    const f = wire(device);
+    const { acts, sent } = bind<PtzActions>("ptz", context(device));
+    const preset = acts.preset();
+    await preset.preview(2);
+    await preset.goto(2);
+    await preset.save(2);
+    await preset.delete(2);
+    await preset.setDefault(2);
+    expect(sent).toEqual([
+      { kind: "set-json", param: 6035, data: { value: 2 }, channel: device.channel },
+      { kind: "set-json", param: 6032, data: { settingstate: 0, value: 2 }, channel: device.channel },
+      { kind: "set-json", param: 6097, data: { value: 2 }, channel: device.channel },
+      { kind: "set-json", param: 6032, data: { settingstate: 0, value: 2 }, channel: device.channel },
+      { kind: "set-json", param: 6033, data: { value: 2 }, channel: device.channel },
+      { kind: "set-payload", cmd: 6242, payload: { index: 2, settingstate: 0 }, channel: device.channel },
+    ]);
+    const ctx = context(device);
+    expect(buildCommand("previewPreset", 2, ctx)).toEqual(sent[0]);
+    expect(buildCommand("gotoPreset", 2, ctx)).toEqual(sent[1]);
+    expect(buildCommand("deletePreset", 2, ctx)).toEqual(sent[4]);
+    expect(buildCommand("setDefaultPosition", 2, ctx)).toEqual(sent[5]);
+    const expected = [
+      '{"commandType":6035,"data":{"value":2}}',
+      '{"commandType":6032,"data":{"settingstate":0,"value":2}}',
+      '{"commandType":6097,"data":{"value":2}}',
+      '{"commandType":6032,"data":{"settingstate":0,"value":2}}',
+      '{"commandType":6033,"data":{"value":2}}',
+    ];
+    for (const command of sent.slice(0, 5)) await f.router.dispatchCommand(DEVICE_SN, command);
+    if (device.attached) {
+      expect(f.level2.mock.calls).toEqual(expected.map((json) => [json, device.channel, 1700]));
+      expect(f.level1).not.toHaveBeenCalled();
+    } else {
+      expect(f.level1.mock.calls).toEqual(expected.map((json) => [1700, json, device.channel]));
+      expect(f.level2).not.toHaveBeenCalled();
+    }
+  });
 
-    it("queries preset IDs and preserves arbitrary returned slot indices", async () => {
-      const query = vi.fn(async () => ({
-        points: [
-          { index: 0, enable: 1 },
-          { index: 3, enable: 1 },
-        ],
-      }));
-      const media = { p2pControlQuery: query } as unknown as MediaProvider;
-      const { acts } = bind<PtzActions>("ptz", context(device), { media });
-      expect(await acts.preset!().list!()).toEqual([
-        { id: 0, raw: { index: 0, enable: 1 } },
-        { id: 3, raw: { index: 3, enable: 1 } },
-      ]);
-      expect(query.mock.calls).toEqual([[6034, { value: 0 }, undefined]]);
-    });
-  }
+  it("queries preset IDs and preserves arbitrary returned slot indices", async () => {
+    const f = wire(device);
+    const points = [
+      { index: 0, enable: 1 },
+      { index: 3, enable: 1 },
+    ];
+    const reply = () => {
+      f.session.emit("data", {
+        commandId: 1351,
+        channel: device.channel,
+        json: { cmd: 6034, payload: { points } },
+      });
+      return true;
+    };
+    f.level1.mockImplementation(reply);
+    f.level2.mockImplementation(reply);
+    const media = f.router.mediaProviderFor(DEVICE_SN);
+    const { acts } = bind<PtzActions>("ptz", context(device), { media });
+    expect(await acts.preset().list!({ timeoutMs: 1000 })).toEqual(
+      points.map((point) => ({ id: point.index, raw: point })),
+    );
+    const expected = '{"commandType":6034,"data":{"value":0}}';
+    if (device.attached) {
+      expect(f.level2.mock.calls).toEqual([[expected, device.channel, 1700]]);
+      expect(f.level1).not.toHaveBeenCalled();
+    } else {
+      expect(f.level1.mock.calls).toEqual([[1700, expected, device.channel]]);
+      expect(f.level2).not.toHaveBeenCalled();
+    }
+  });
 });
 
-describe("T8426 rotation-only surface", () => {
+describe("T8426 rotation", () => {
   const ctx = context(models[2]!);
-  it("withholds the unconfirmed preset namespace even with a query provider", () => {
-    const { acts } = bind<PtzActions>("ptz", ctx, { media: { p2pControlQuery: vi.fn() } as unknown as MediaProvider });
-    expect(acts.preset).toBeUndefined();
-  });
-  it.each(["gotoPreset", "previewPreset", "deletePreset", "setDefaultPosition"])("refuses the %s intent", (action) => {
-    expect(buildCommand(action, 2, ctx)).toBeUndefined();
-  });
   it("ignores the rotate zoom argument without adding an unsupported field", () => {
     expect(rotateCommand("left", ctx, 2)).toEqual({
       kind: "set-json",
@@ -159,6 +176,7 @@ describe("T8426 rotation-only surface", () => {
       data: { cmd_type: 1, rotate_type: 1 },
       channel: 4,
     });
+    expect(buildCommand("zoom", 2, ctx)).toBeUndefined();
   });
 });
 
