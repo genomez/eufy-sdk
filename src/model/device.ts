@@ -425,6 +425,7 @@ export class Device {
   private refresher?: () => Promise<void>;
   /** Guards against firing more than one background refresh at a time (coalesces rapid stale reads). */
   private refreshInFlight = false;
+  private refreshSuppressed = false;
   /**
    * Host-supplied diagnostics sink. Defaults to {@link noopLogger} (silent) so a bare model object
    * stays quiet; the facade passes its own `logger` through {@link fromRecord}. Used to WARN when a
@@ -842,6 +843,17 @@ export class Device {
     this.refresher = policy.refresh;
   }
 
+  /** Read current model values synchronously without scheduling a read-through refresh. */
+  readWithoutRefresh<T>(read: () => T): T {
+    const wasSuppressed = this.refreshSuppressed;
+    this.refreshSuppressed = true;
+    try {
+      return read();
+    } finally {
+      this.refreshSuppressed = wasSuppressed;
+    }
+  }
+
   /** Scalar schemas derived from the typed member reads; unexposed parameters remain explicitly marked. */
   getPropertySpecs(): readonly PropertySpec[] {
     return this.properties.map((spec) => scalarPropertySpec(this.capabilities, spec, this.propertyReadContext));
@@ -1205,11 +1217,10 @@ export class Device {
 
   /** Keep read-through freshness active when a caller reuses a property projection. */
   refreshPropertiesIfStale(): void {
-    if (this.refresher && !this.refreshInFlight) {
-      let oldest: number | undefined;
-      for (const v of this.state.values()) oldest = oldest === undefined ? v.ts : Math.min(oldest, v.ts);
-      if (oldest !== undefined && Date.now() - oldest > this.staleAfterMs) this.scheduleRefresh();
-    }
+    if (this.refreshSuppressed || !this.refresher || this.refreshInFlight) return;
+    let oldest: number | undefined;
+    for (const v of this.state.values()) oldest = oldest === undefined ? v.ts : Math.min(oldest, v.ts);
+    if (oldest !== undefined && Date.now() - oldest > this.staleAfterMs) this.scheduleRefresh();
   }
 
   /** Renew the local cache age after a fresh lookup returns the same property snapshot. @internal */
@@ -1226,7 +1237,7 @@ export class Device {
    * the reader (a failed refresh just leaves the last-known value in place).
    */
   private scheduleRefresh(): void {
-    if (!this.refresher || this.refreshInFlight) return;
+    if (this.refreshSuppressed || !this.refresher || this.refreshInFlight) return;
     this.refreshInFlight = true;
     try {
       void this.refresher().finally(() => {

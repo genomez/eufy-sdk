@@ -796,8 +796,8 @@
       "sha256": "772eb0efdd6cd206e65aac3a349f84a6534a5a481cc22368a3d59f93e72c0247"
     },
     "src/model/__tests__/device-cache.spec.ts": {
-      "bytes": 6685,
-      "sha256": "c67b37e9a0dba397d731dbc91030682e71fbd4d5c7e6477d5cc6c92bf4612282"
+      "bytes": 8175,
+      "sha256": "31ebb3f468b1607d1b3d1d9ee06534a555037e1c40785df7ee7c4c08f75f36d2"
     },
     "src/model/__tests__/device-family.spec.ts": {
       "bytes": 1831,
@@ -1252,8 +1252,8 @@
       "sha256": "980e914655dab761dd0b1359f80bc13a18a1cd4d8f3e0aab54db837dd378160e"
     },
     "src/model/device.ts": {
-      "bytes": 65654,
-      "sha256": "874af6a3f27dd3888d54b5c898e0a403e671114a16438b0d29c2cf65df675dc8"
+      "bytes": 66062,
+      "sha256": "13d76dda26c64076cb486d158769499116f262527f24a34dc9c888ce3c3d6e64"
     },
     "src/model/index.ts": {
       "bytes": 5396,

@@ -50,6 +50,47 @@ describe("Device read-through freshness cache", () => {
     resolveRefresh();
   });
 
+  it("reads stale values without scheduling refresh throughout a nested synchronous read", () => {
+    const dev = makeDevice();
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    dev.setFreshnessPolicy({ staleAfterMs: 15_000, refresh });
+    dev.applyParams({ 1101: "50" }, Date.now() - 20_000);
+
+    const bulk = dev.readWithoutRefresh(() => {
+      expect(dev.readWithoutRefresh(() => dev.getProperty("battery")?.value)).toBe(50);
+      dev.refreshPropertiesIfStale();
+      return dev.getProperties();
+    });
+    expect(bulk.battery.value).toBe(50);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(dev.getProperties()).toEqual(bulk);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("restores freshness scheduling when a synchronous read throws", () => {
+    const dev = makeDevice();
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const error = new Error("synthetic read failure");
+    dev.setFreshnessPolicy({ staleAfterMs: -1, refresh });
+    dev.applyParams({ 1101: "50" });
+
+    expect(() =>
+      dev.readWithoutRefresh(() => {
+        expect(() =>
+          dev.readWithoutRefresh(() => {
+            dev.getProperty("battery");
+            throw error;
+          }),
+        ).toThrow(error);
+        dev.getProperty("battery");
+        expect(refresh).not.toHaveBeenCalled();
+        throw error;
+      }),
+    ).toThrow(error);
+    expect(dev.getProperty("battery")?.value).toBe(50);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
   it("a refresh that lands via applyParams makes subsequent reads fresh again", async () => {
     const dev = makeDevice();
     const refresh = vi.fn(async () => {
