@@ -1,3 +1,45 @@
+# S1 experimental.18 modifications
+
+Modified by genomez on 2026-12-04. Adds T8426 presets and publishes the SDK paired with experimental.18.
+
+Changed paths since experimental.17
+
+- `BUILD_PROVENANCE.json`
+- `MODIFICATIONS.md`
+- `PUBLICATION.json`
+- `README.md`
+- `RELEASE_NOTES.md`
+- `SOURCE_MANIFEST.json`
+- `docs/ptz.md`
+- `package-lock.json`
+- `package.json`
+- `src/__tests__/ptz-wire.spec.ts`
+- `src/client/__tests__/device-model-reuse.spec.ts`
+- `src/client/__tests__/poll.spec.ts`
+- `src/client/__tests__/rtc-effect-confirmation.spec.ts`
+- `src/client/__tests__/rtc-late-contrary.spec.ts`
+- `src/client/eufy-mega.ts`
+- `src/client/rtc-late-contrary.ts`
+- `src/client/rtc-state.ts`
+- `src/model/__tests__/device-cache.spec.ts`
+- `src/model/__tests__/projection-revision.spec.ts`
+- `src/model/capabilities/index.ts`
+- `src/model/capabilities/members.ts`
+- `src/model/capabilities/ptz.ts`
+- `src/model/device.ts`
+- `src/transport/p2p/__tests__/annexb-coded-geometry.spec.ts`
+- `src/transport/p2p/annexb.ts`
+- `src/transport/rtc/__tests__/information-refresh.spec.ts`
+- `src/transport/rtc/__tests__/live-start-lifecycle.spec.ts`
+- `src/transport/rtc/__tests__/live.spec.ts`
+- `src/transport/rtc/command-router.ts`
+- `src/transport/rtc/live-hevc-poc.ts`
+- `src/transport/rtc/live-reorder.ts`
+- `src/transport/rtc/live-timing.ts`
+- `src/transport/rtc/live.ts`
+
+## Earlier modifications
+
 # S1 experimental.17 modifications
 
 Modified by genomez on 2026-11-25. Adds T8416 privacy read-back, renewal retry and failed-connection tracking, and supported spotlight and station battery reporting. Disables the early RTC offer cutoff by default.

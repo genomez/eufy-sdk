@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "0.2.1-s1.experimental.17",
-  "publishedBase": "2b207cc1eb0dd98ea2e21bdc02c9ccbb0d4a09fd",
+  "version": "0.2.1-s1.experimental.18",
+  "publishedBase": "31680a941f633b53f187c8503fc01118c0488338",
   "files": {
     ".editorconfig": {
       "bytes": 487,
@@ -37,7 +37,7 @@
     },
     "BUILD_PROVENANCE.json": {
       "bytes": 213,
-      "sha256": "18bb09da1c70e62723631f6efabec77146a88e4f239c674c9467e6695bdf7457"
+      "sha256": "1d87210896a263cd8598b00e3051dc547bf38d0d45c0580ea107705053d83236"
     },
     "CONTRIBUTING.md": {
       "bytes": 9910,
@@ -56,20 +56,20 @@
       "sha256": "b208eae7041fb7818ebd636d0778b49e242543be9a980ac9dcbaf98449660a2b"
     },
     "MODIFICATIONS.md": {
-      "bytes": 83446,
-      "sha256": "c9e0cd564943c11eb1f03f1264dcf91b1e1e1303da8a0c1c9556e517d66fc1d4"
+      "bytes": 84833,
+      "sha256": "79103aa422a51084b63f21f8ce1a8366fc7483c38f913ca49a5acd87c15a16e4"
     },
     "PUBLICATION.json": {
       "bytes": 213,
-      "sha256": "18bb09da1c70e62723631f6efabec77146a88e4f239c674c9467e6695bdf7457"
+      "sha256": "1d87210896a263cd8598b00e3051dc547bf38d0d45c0580ea107705053d83236"
     },
     "README.md": {
       "bytes": 24113,
-      "sha256": "cbb5f1f6598c851ea8becc2249a11ca28bbdfaf0f90f434dcd55a9effef8a8b6"
+      "sha256": "15193bdc0920dfbb327f3dbe0583878546fd0020cf1a7f58abc6aae4a66d372b"
     },
     "RELEASE_NOTES.md": {
-      "bytes": 2150,
-      "sha256": "20a12c6c25a46061a695aa810b4f26a1a38568d7730a0b47f9acd2d203b110ef"
+      "bytes": 2790,
+      "sha256": "3253edb6b18a3af817cb9a75cda636566ebef36a40bac09aa191a78f1fd490e3"
     },
     "docs/T9000_RTC_SETTINGS.md": {
       "bytes": 20032,
@@ -116,8 +116,8 @@
       "sha256": "f510de14a6c02e67f5267f24b80ba2092e3237d64875a2d8e907c5b40af890ad"
     },
     "docs/ptz.md": {
-      "bytes": 5045,
-      "sha256": "5c2327d3749397668bdd68e732a11ee3d2b53fb273fc25c84da11a475f4ab221"
+      "bytes": 5081,
+      "sha256": "ea8b664b66b2e864b519def9384b756197aaaf3f89b71a00c5a741789d56d583"
     },
     "docs/realtime.md": {
       "bytes": 2605,
@@ -213,11 +213,11 @@
     },
     "package-lock.json": {
       "bytes": 88834,
-      "sha256": "392cd8ddf22590961a6e18af961ef9ba9d90e7d3a4fc8b7dfb238a6598eae109"
+      "sha256": "7414882ee25c3b37a496622af0c1ccf4f589559a1dec1304367997f8666dab0c"
     },
     "package.json": {
       "bytes": 2994,
-      "sha256": "f3e4fff1254ab2bfde339c17d8885baff79843ea6bb8d733cba8bef892d1deea"
+      "sha256": "32e99a91e3c33a02eb55738ad9b59543b5079ae4ea6dcfb60c1faeaf4a96b859"
     },
     "scripts/bundle.mjs": {
       "bytes": 2577,
