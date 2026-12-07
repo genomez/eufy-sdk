@@ -210,6 +210,29 @@ it("writes through the regular property setter and requires a matching read", as
   expect((await client.getDevice(camera)).getPropertyValue("viewMode")).toBe(12);
 });
 
+it("confirms an untimed read that matches a timed push received during the read", async () => {
+  const { client, inner, cloud, deliver } = fixture();
+  cloud("0");
+  const device = await client.getDevice(camera);
+  deliver({ db_bypass_str: [{ ...row("MA=="), update_time: seconds }] });
+  vi.spyOn(inner.rtc, "dispatchCommandWithReceipt").mockImplementation(async (_sn, _command, options) => {
+    options?.onSent?.(now);
+    const readIssuedAt = 15;
+    deliver({ cmd: 1103, db_bypass_str: [{ ...row("MTI="), update_time: seconds + 1 }] }, 1351);
+    expect(device.getPropertyValue("viewMode")).toBe(12);
+    options?.onInformation?.({
+      frame: deliver({ params: [row(12)] }, 1103, readIssuedAt),
+      notificationCorrelation: "temporal-only",
+    });
+    return ack;
+  });
+  await expect(client.setPropertyWithReceipt(camera, "viewMode", 12)).resolves.toMatchObject({
+    effect: "confirmed_report",
+  });
+  deliver({ params: [row(0)] });
+  expect(device.getPropertyValue("viewMode")).toBe(12);
+});
+
 it("reports unavailable read-back after a good ACK and preserves the last report", async () => {
   const { client, inner, cloud } = fixture();
   cloud("0");

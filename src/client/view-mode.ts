@@ -65,7 +65,7 @@ export function nextViewMode(
     if (time === undefined) {
       const issued = station.readIssuedAtMonotonicMs;
       if (issued === undefined || issued <= timed.receivedAtMonotonicMs || station.receivedAtMonotonicMs < issued)
-        return;
+        return sample.raw === current?.raw ? current : undefined;
     } else if (time <= timed.producerTimeMs) {
       if (time < timed.producerTimeMs || sample.raw !== current?.raw) return;
       return current;
