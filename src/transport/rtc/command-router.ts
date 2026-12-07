@@ -98,7 +98,7 @@ import type { FfmpegLevel } from "../ffmpeg.js";
 import type { MediaProvider, LiveStreamConsumer } from "../../core/contracts.js";
 
 import { buildRtcControlPacket, rtcCommandIds, rtcCommandRoutable } from "./control-command.js";
-import { isViewModeWriteTarget, VIEW_MODE_PARAM } from "./view-mode-command.js";
+import { isViewModeValueForModel, isViewModeWriteTarget, VIEW_MODE_PARAM } from "./view-mode-command.js";
 import { PORTAL_STATION_CHANNEL } from "./commands.js";
 import { collectStorageCandidate } from "./storage-candidate.js";
 import {
@@ -1377,7 +1377,10 @@ export class RtcCommandRouter {
     const viewMode = channelPayload && cmd.cmd === VIEW_MODE_PARAM;
     const channelPayloadAllowed = (device: EufyDevice, parent: EufyDevice) =>
       !channelPayload ||
-      ((!viewMode || (device.sn !== parent.sn && isViewModeWriteTarget(device.model, parent.model))) &&
+      ((!viewMode ||
+        (device.sn !== parent.sn &&
+          isViewModeWriteTarget(device.model, parent.model) &&
+          isViewModeValueForModel(device.model, cmd.payload.video_type))) &&
         this.deps.channelPayloadTargetAllowed?.(device, parent, channel, cmd.cmd) === true);
     if (!channelPayloadAllowed(dev, station)) throw new Error("RTC channel payload requires a verified target");
     const passiveReadback = commandObservation(cmd)?.passiveReadback === true;

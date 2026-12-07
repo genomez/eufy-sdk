@@ -51,6 +51,7 @@ export function rtcCommandRoutable(cmd: Command): cmd is RtcControlCommand {
   if (!RTC_CONTROL_COMMAND_KINDS.has(cmd.kind)) return false;
   const id = "param" in cmd ? cmd.param : "cmd" in cmd ? cmd.cmd : undefined;
   if (id === undefined || !Number.isInteger(id) || id < 0 || id > 65535) return false;
+  if (id === VIEW_MODE_PARAM && cmd.kind !== "set-channel-payload") return false;
   if (cmd.kind === "set-param" && cmd.form === "int-string") return false;
   if (cmd.kind === "set-json-raw") return false;
   if (cmd.kind === "set-channel-payload") {

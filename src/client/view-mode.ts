@@ -100,6 +100,7 @@ export interface ViewModeObservationRow {
 export interface ViewModeObservation {
   current: ViewModeObservationRow | null;
   recent: readonly ViewModeObservationRow[];
+  nonNumericCount: number;
 }
 
 export class ViewModeObservationError extends Error {
@@ -113,6 +114,7 @@ export class ViewModeObservationError extends Error {
 interface ViewModeHistory {
   current: ViewModeObservationRow | null;
   recent: ViewModeObservationRow[];
+  nonNumericCount: number;
   state?: ViewModeState;
 }
 
@@ -127,13 +129,15 @@ export class ViewModeObservations {
     station?: ViewModeStationReceipt,
     currentCandidate = true,
   ): ViewModeObservationRow | undefined {
-    if (!/^-?\d+$/.test(sample.raw)) return;
-    const value = Number(sample.raw);
-    if (!Number.isSafeInteger(value)) return;
+    let history = this.cameras.get(key);
+    if (!history) this.cameras.set(key, (history = { current: null, recent: [], nonNumericCount: 0 }));
+    const value = /^-?\d+$/.test(sample.raw) ? Number(sample.raw) : NaN;
+    if (!Number.isSafeInteger(value)) {
+      history.nonNumericCount++;
+      return;
+    }
     const row = Object.freeze({ value, source, receivedAtMs, producerTimeMs: sample.producerTimeMs ?? null });
 
-    let history = this.cameras.get(key);
-    if (!history) this.cameras.set(key, (history = { current: null, recent: [] }));
     history.recent.unshift(row);
     history.recent.length = Math.min(history.recent.length, 8);
     if (currentCandidate) {
@@ -159,7 +163,11 @@ export class ViewModeObservations {
 
   snapshot(key: string): ViewModeObservation {
     const history = this.cameras.get(key);
-    return { current: history?.current ?? null, recent: history?.recent.slice() ?? [] };
+    return {
+      current: history?.current ?? null,
+      recent: history?.recent.slice() ?? [],
+      nonNumericCount: history?.nonNumericCount ?? 0,
+    };
   }
 
   resetWatermarks(stationSn: string): void {

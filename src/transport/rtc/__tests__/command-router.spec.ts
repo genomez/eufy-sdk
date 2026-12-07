@@ -220,10 +220,21 @@ describe("RtcCommandRouter", () => {
     router.close();
   });
 
-  it.each([0, 12])(
-    "serializes View Mode %i with ordinary station writes and waits for the command ACK",
-    async (value) => {
+  it.each([
+    { model: "T8425", value: 0 },
+    { model: "T8425", value: 12 },
+    { model: "T8416", value: 0 },
+    { model: "T8416", value: 12 },
+    { model: "T8214", value: 2 },
+    { model: "T8214", value: 3 },
+    { model: "T8214", value: 4 },
+    { model: "T8214", value: 5 },
+    { model: "T8214", value: 12 },
+  ])(
+    "serializes $model View Mode $value with ordinary station writes and waits for the command ACK",
+    async ({ model, value }) => {
       const { router, sessions } = makeRouter({
+        findDevice: (sn) => (sn === CAMERA ? { ...camera, model } : sn === SN ? station : undefined),
         channelPayloadTargetAllowed: (_device, _station, channel, id) => channel === 2 && id === 6243,
         ackTimeoutMs: 2000,
       });
@@ -236,7 +247,7 @@ describe("RtcCommandRouter", () => {
       const command = { kind: "set-channel-payload" as const, cmd: 6243, channel: 2, payload };
       try {
         for (const invalid of [
-          { ...payload, video_type: 2 },
+          { ...payload, video_type: 7 },
           { ...payload, transaction: Date.now() },
           { ...payload, restore: 0 },
           { ...payload, extra: true },
@@ -352,9 +363,17 @@ describe("RtcCommandRouter", () => {
     }
   });
 
-  it("rejects View Mode at the router even if the injected channel rule allows a different camera model", async () => {
+  it.each([
+    { model: "T8426", parent: "T9000", value: 12 },
+    { model: "T8425", parent: "T9000X", value: 12 },
+    { model: "T8425", parent: "T9000", value: 2 },
+    { model: "T8416", parent: "T9000", value: 5 },
+    { model: "T8214", parent: "T9000", value: 0 },
+  ])("rejects 6243 value $value for $model on $parent even if the injected channel rule allows it", async ({
+    model, parent, value,
+  }) => {
     const { router, sessions } = makeRouter({
-      findDevice: (sn) => (sn === CAMERA ? { ...camera, model: "T8416" } : sn === SN ? station : undefined),
+      findDevice: (sn) => (sn === CAMERA ? { ...camera, model } : sn === SN ? { ...station, model: parent } : undefined),
       channelPayloadTargetAllowed: () => true,
     });
     await expect(
@@ -362,9 +381,20 @@ describe("RtcCommandRouter", () => {
         kind: "set-channel-payload",
         cmd: 6243,
         channel: 2,
-        payload: { restore: 1, video_type: 12, transaction: String(Date.now()) },
+        payload: { restore: 1, video_type: value, transaction: String(Date.now()) },
       }),
     ).rejects.toThrow(/verified target/);
+    expect(sessions).toHaveLength(0);
+  });
+
+  it("refuses 6243 through generic payload and JSON intents", async () => {
+    const { router, sessions } = makeRouter({ channelPayloadTargetAllowed: () => true });
+    await expect(
+      router.dispatchCommand(CAMERA, { kind: "set-payload", cmd: 6243, channel: 2, payload: {} }),
+    ).rejects.toThrow(/not routable/);
+    await expect(
+      router.dispatchCommand(CAMERA, { kind: "set-json", param: 6243, channel: 2, data: {} }),
+    ).rejects.toThrow(/not routable/);
     expect(sessions).toHaveLength(0);
   });
 

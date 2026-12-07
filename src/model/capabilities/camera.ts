@@ -7,6 +7,7 @@ import {
   isIndoorCamMini,
   isIndoorPanTiltS350,
   isStation9000,
+  isT8214OnT9000,
   isT8416OnT9000,
   isT8425OnT9000,
 } from "../device-family.js";
@@ -467,11 +468,28 @@ function hasStationPrivacy(ctx: AvailabilityContext): boolean {
 /** Internal projections may use negative IDs, outside the device parameter space. */
 export const VIEW_MODE_STATE = -6243;
 
-/** Only an unambiguously addressed T8425 on its verified parent has this setting. */
+const CAMERA_VIEW_MODES: Record<number, string> = { 0: "Single View", 12: "Dual View" };
+const DOORBELL_VIEW_MODES: Record<number, string> = {
+  2: "PiP top-left",
+  3: "PiP top-right",
+  4: "PiP bottom-left",
+  5: "PiP bottom-right",
+  12: "Stacked",
+};
+
+/** View Mode requires a uniquely addressed child on its matching station. */
 function hasViewMode(ctx: AvailabilityContext): boolean {
   return (
-    ctx.homeBaseAttached === true && ctx.channelIsUnambiguous === true && isT8425OnT9000(ctx.model, ctx.stationModel)
+    ctx.homeBaseAttached === true &&
+    ctx.channelIsUnambiguous === true &&
+    (isT8425OnT9000(ctx.model, ctx.stationModel) ||
+      isT8416OnT9000(ctx.model, ctx.stationModel) ||
+      isT8214OnT9000(ctx.model, ctx.stationModel))
   );
+}
+
+function viewModeDomain(ctx: AvailabilityContext): Record<number, string> {
+  return isT8214OnT9000(ctx.model, ctx.stationModel) ? DOORBELL_VIEW_MODES : CAMERA_VIEW_MODES;
 }
 
 /** A station privacy request writes one addressed command. Other transports keep their P2P burst. */
@@ -947,14 +965,17 @@ export const CAMERA_MEMBERS = {
     param: VIEW_MODE_STATE,
     type: "enum",
     kind: "enum",
-    enumValues: { 0: "Single View", 12: "Dual View" },
+    enumValues: CAMERA_VIEW_MODES,
+    enumValuesFor: viewModeDomain,
+    deviceEnumWrites: true,
     requiresRead: true,
     available: hasViewMode,
     provenance: "verified",
-    description: "View Mode for a T8425 attached to HomeBase S1.",
-    coerce: (raw) => (raw === "0" ? 0 : raw === "12" ? 12 : undefined),
+    description: "View Mode for T8425, T8416 and T8214 cameras attached to HomeBase S1.",
+    coerce: (raw) => (typeof raw === "string" && /^(?:[02345]|12)$/.test(raw) ? Number(raw) : undefined),
     write: (value, ctx) => {
-      if (value !== 0 && value !== 12) throw new RangeError("Invalid View Mode");
+      if (typeof value !== "number" || !Object.hasOwn(viewModeDomain(ctx), value))
+        throw new RangeError("Invalid View Mode");
       return {
         kind: "set-channel-payload",
         cmd: CAMERA_CMD.VIEW_MODE,

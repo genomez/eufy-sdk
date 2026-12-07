@@ -83,7 +83,7 @@ function row(value: unknown, channel = 2) {
 
 it.each(["T8425", "T8416", "T8214"])("retains all raw View Mode values independently for %s", async (model) => {
   const { client, cloud, deliver } = fixture(model);
-  expect(client.getViewModeObservation(camera)).toEqual({ current: null, recent: [] });
+  expect(client.getViewModeObservation(camera)).toEqual({ current: null, recent: [], nonNumericCount: 0 });
   cloud("2", seconds - 1);
   expect(client.getViewModeObservation(camera).current).toEqual({
     value: 2, source: "cloud_param", receivedAtMs: now, producerTimeMs: (seconds - 1) * 1000,
@@ -103,6 +103,8 @@ it.each(["T8425", "T8416", "T8214"])("retains all raw View Mode values independe
   expect(client.getViewModeObservation(sibling).recent).toMatchObject([{ value: 12 }]);
   deliver({ params: [row("bad"), { ...row(100), device_channel: 3 }] });
   expect(client.getViewModeObservation(camera).recent).toHaveLength(6);
+  expect(client.getViewModeObservation(camera).nonNumericCount).toBe(1);
+  expect(client.getViewModeObservation(sibling).nonNumericCount).toBe(0);
   for (let value = 10; value < 14; value++) cloud(String(value));
   expect(client.getViewModeObservation(camera).recent.map(({ value }) => value)).toEqual([13, 12, 11, 10, 99, 12, 5, 4]);
   expect(client.getViewModeObservation(camera).current?.value).toBe(99);
@@ -125,18 +127,42 @@ it.each(["T8425", "T8416", "T8214"])("reads only a consistent selected-camera sa
     readBack: { value: 5, source: "station_read", receivedAtMs: now, producerTimeMs: null },
     notificationCorrelation: "temporal-only",
   });
-  expect(client.getViewModeObservation(camera)).toEqual({ current: response.readBack, recent: [response.readBack] });
+  expect(client.getViewModeObservation(camera)).toEqual({
+    current: response.readBack, recent: [response.readBack], nonNumericCount: 0,
+  });
   expect(client.getViewModeObservation(sibling).current).toMatchObject({ value: 12, source: "station_information" });
   expect(refresh).toHaveBeenCalledWith(hub, { source: "explicit", signal: expect.any(AbortSignal) });
   refresh.mockImplementation(async () => ({
     frame: deliver({ params: [row(2), row(3)] }, 1103, 2),
     notificationCorrelation: "temporal-only",
   }));
-  await expect(client.readViewModeObservation(camera)).resolves.toMatchObject({ readBack: null });
+  await expect(client.readViewModeObservation(camera)).resolves.toMatchObject({
+    readBack: null, readBackReason: "inconsistent",
+  });
   expect(client.getViewModeObservation(camera)).toMatchObject({
     current: response.readBack, recent: [{ value: 3 }, { value: 2 }, response.readBack],
   });
   expect(dispatch).not.toHaveBeenCalled();
+});
+
+it("distinguishes nonnumeric station rows from missing rows without retaining their contents", async () => {
+  const { client, inner, deliver } = fixture("T8214");
+  const refresh = vi.spyOn(inner.rtc, "refreshInformation").mockImplementation(async () => ({
+    frame: deliver({ params: [row(12, 3)] }, 1103, 1),
+    notificationCorrelation: "temporal-only",
+  }));
+  vi.spyOn(inner.rtc, "informationResultCurrent").mockReturnValue(true);
+  await expect(client.readViewModeObservation(camera)).resolves.toMatchObject({
+    readBack: null, readBackReason: "missing",
+  });
+  refresh.mockImplementation(async () => ({
+    frame: deliver({ db_bypass_str: [row("eyJmaXh0dXJlIjp0cnVlfQ==")] }, 1103, 2),
+    notificationCorrelation: "temporal-only",
+  }));
+  await expect(client.readViewModeObservation(camera)).resolves.toMatchObject({
+    readBack: null, readBackReason: "non_numeric",
+  });
+  expect(client.getViewModeObservation(camera)).toEqual({ current: null, recent: [], nonNumericCount: 1 });
 });
 
 it("retains older station rows without displacing a newer timed observation", () => {
@@ -165,11 +191,13 @@ it("retains individual cloud rows and does not treat a coerced array as a number
       { param_type: param, param_value: [4] },
     ],
   });
-  await client.getDevice(camera);
+  const device = await client.getDevice(camera);
   expect(client.getViewModeObservation(camera)).toMatchObject({
     current: { value: 3, producerTimeMs: null },
     recent: [{ value: 3, producerTimeMs: null }, { value: 2, producerTimeMs: seconds * 1000 }],
+    nonNumericCount: 1,
   });
+  expect(device.getPropertyValue("viewMode")).toBeUndefined();
 });
 
 it("records a flat scalar row without changing the T8425 select input", async () => {
@@ -186,17 +214,27 @@ it("records a flat scalar row without changing the T8425 select input", async ()
   expect((await client.getDevice(camera)).getPropertyValue("viewMode")).toBe(12);
 });
 
-it.each(["T8416", "T8214"])("keeps flat observations out of properties and property events for %s", async (model) => {
-  const { client, deliver } = fixture(model);
+it.each([
+  { model: "T8416", before: 0, after: 12, unknown: 2 },
+  { model: "T8214", before: 5, after: 3, unknown: 0 },
+])("keeps timed station rows ahead of stale cloud and unknown values unknown for $model", async ({
+  model, before, after, unknown,
+}) => {
+  const { client, cloud, deliver } = fixture(model);
+  cloud(String(before), seconds - 1);
   const device = await client.getDevice(camera);
-  const properties = device.getProperties();
-  const changes = vi.fn();
-  client.on("propertiesObserved", changes);
-  deliver({ cmd: 1103, db_bypass_str: [{ ...row(99), update_time: seconds }] }, 1351);
-  expect(client.getViewModeObservation(camera).current?.value).toBe(99);
-  expect(device.getProperties()).toEqual(properties);
-  expect(device.properties.some(({ name }) => name === "viewMode")).toBe(false);
-  expect(changes).not.toHaveBeenCalled();
+  expect(device.getPropertyValue("viewMode")).toBe(before);
+  deliver({ cmd: 1103, params: [row(after)] }, 1351);
+  expect(device.getPropertyValue("viewMode")).toBe(before);
+  deliver({ cmd: 1103, params: [{ ...row(after), update_time: seconds }] }, 1351);
+  expect(device.getPropertyValue("viewMode")).toBe(after);
+  cloud(String(before), seconds - 1);
+  deliver({ params: [row(before)] });
+  expect(device.getPropertyValue("viewMode")).toBe(after);
+  deliver({ cmd: 1103, db_bypass_str: [{ ...row(unknown), update_time: seconds + 1 }] }, 1351);
+  expect(client.getViewModeObservation(camera).current?.value).toBe(unknown);
+  expect(device.getPropertyValue("viewMode")).toBeUndefined();
+  expect(device.properties.find(({ name }) => name === "viewMode")?.writable).toBe(true);
 });
 
 it.each([["T8426", "T9000"], ["T8425", "T8030"], ["T8416", "T8030"], ["T8214", "T8030"]])(
@@ -210,6 +248,15 @@ it.each([["T8426", "T9000"], ["T8425", "T8030"], ["T8416", "T8030"], ["T8214", "
     expect(refresh).not.toHaveBeenCalled();
   },
 );
+
+it("safely omits View Mode when the station type is known but its model is absent", async () => {
+  const { client, inner, cloud } = fixture();
+  Object.assign(inner.registry.list().find(({ sn }) => sn === hub)!, { model: undefined });
+  cloud("0");
+  const device = await client.getDevice(camera);
+  expect(device.properties.some(({ name }) => name === "viewMode")).toBe(false);
+  await expect(client.readViewModeObservation(camera)).rejects.toMatchObject({ reason: "unsupported_target" });
+});
 
 it("projects cloud and periodic values independently of the legacy boolean", async () => {
   expect(paramDef("security", param)).toMatchObject({ name: "videoAndRecordType", type: "bool" });
@@ -229,7 +276,7 @@ it("projects cloud and periodic values independently of the legacy boolean", asy
   cloud("0");
   expect(device.getPropertyValue("viewMode")).toBe(12);
   expect(device.getProperties().videoAndRecordType.value).toBe(false);
-  expect((await client.getDevice(sibling)).properties.some(({ name }) => name === "viewMode")).toBe(false);
+  expect((await client.getDevice(sibling)).getPropertyValue("viewMode")).toBe(0);
 });
 
 it("honors timed flat and wrapped rows and clears state for an unknown mode", async () => {
@@ -299,10 +346,10 @@ it("recovers after a missing ACK only from an untimed read requested after the t
 });
 
 it.each([
-  ["T8416", "T9000"],
-  ["T8214", "T9000"],
   ["T8426", "T9000"],
   ["T8425", "T8030"],
+  ["T8416", "T8030"],
+  ["T8214", "T8030"],
 ])("never advertises or sends View Mode for %s paired with %s", async (model, parent) => {
   const { client, inner, cloud, deliver } = fixture(model, parent);
   cloud("0");
