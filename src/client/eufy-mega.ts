@@ -55,6 +55,7 @@ import {
   viewModeSample,
   type ViewModeReadFailure,
   type ViewModeSample,
+  type ViewModeStationReceipt,
   type ViewModeState,
 } from "./view-mode.js";
 import { VIEW_MODE_STATE } from "../model/capabilities/camera.js";
@@ -883,11 +884,7 @@ export class EufyMega extends EventEmitter {
         if (!Object.hasOwn(params, VIEW_MODE_PARAM)) return;
         const target = this.findViewModeTarget(sn);
         if (target)
-          this.acceptViewMode(
-            target,
-            viewModeSample(params[VIEW_MODE_PARAM]!, reportedTimes[VIEW_MODE_PARAM]),
-            "cloud",
-          );
+          this.acceptViewMode(target, viewModeSample(params[VIEW_MODE_PARAM]!, reportedTimes[VIEW_MODE_PARAM]));
       },
       onCloudParams: (sn, params) => this.cameraHealthIngress?.params(sn, params, "cloud_params"),
       onError: (e, inventoryError) => this.reportError(e, "device_registry", inventoryError),
@@ -968,12 +965,14 @@ export class EufyMega extends EventEmitter {
       onTransport: (sn, state) => this.cameraHealthIngress.parent(sn, state, "rtc"),
       observeLiveMedia: (sn) => this.cameraHealthIngress.live(sn),
       onSessionReplaced: (stationSn) => {
+        this.resetViewModeWatermarks(stationSn);
         this.lateContrary.closeStation(stationSn);
         this.guardOwner().closeStation(stationSn);
         this.refreshPendingGuardState(stationSn);
       },
       onSessionConnected: (stationSn) => this.refreshPendingGuardState(stationSn),
       onSessionClosed: (stationSn) => {
+        this.resetViewModeWatermarks(stationSn);
         this.guardOwner().closeStation(stationSn);
         this.lateContrary.closeStation(stationSn);
         this.lateEffects.closeStation(stationSn);
@@ -1293,6 +1292,7 @@ export class EufyMega extends EventEmitter {
     shadow: (() => void)[],
   ): void {
     const observedAtMs = Date.now();
+    const receivedAtMonotonicMs = identity?.receivedAtMonotonicMs ?? performance.now();
     const receivedAtMs = this.rtc.informationFrameReceivedAtMs(frame);
     type PrivacyRow = StationPrivacyReport & { value: string };
     const timedPrivacyReports = new Map<string, PrivacyRow>();
@@ -1407,14 +1407,19 @@ export class EufyMega extends EventEmitter {
         (candidate.producerTimeMs ?? 0) > (newest.producerTimeMs ?? 0) ? candidate : newest,
       );
       const consistent = rows.samples.every((row) => row.raw === sample.raw);
+      const station = {
+        stationSn,
+        receivedAtMonotonicMs,
+        readIssuedAtMonotonicMs: identity?.readGeneration === undefined ? undefined : identity.readIssuedAtMonotonicMs,
+      };
       if (identity?.readGeneration !== undefined) {
         let reads = this.viewModeReads.get(frame);
         if (!reads) this.viewModeReads.set(frame, (reads = new Map()));
-        reads.set(target.key, consistent ? sample : "inconsistent");
+        reads.set(target.key, consistent ? { sample, station } : "inconsistent");
         if (!consistent) continue;
       }
       if (rows.samples.every((row) => row.producerTimeMs !== sample.producerTimeMs || row.raw === sample.raw))
-        this.acceptViewMode(target, sample, "station", undefined, receivedAtMs ?? observedAtMs);
+        this.acceptViewMode(target, sample, station, receivedAtMs ?? observedAtMs);
     }
     const inspected = inspectRtcPushSignal(stationSn, frame, this.registry);
     const signal = inspected.signal;
@@ -1880,7 +1885,10 @@ export class EufyMega extends EventEmitter {
   }
 
   private readonly viewModes = new Map<string, ViewModeState>();
-  private viewModeReads = new WeakMap<PortalResponse, Map<string, ViewModeSample | "inconsistent">>();
+  private viewModeReads = new WeakMap<
+    PortalResponse,
+    Map<string, { sample: ViewModeSample; station: ViewModeStationReceipt } | "inconsistent">
+  >();
 
   /** Resolve the exact model pair and the channel's unique owner. */
   private viewModeTarget(device: EufyDevice, roster: readonly EufyDevice[], conflicts: ReadonlySet<string>) {
@@ -1911,18 +1919,24 @@ export class EufyMega extends EventEmitter {
   private acceptViewMode(
     target: NonNullable<ReturnType<EufyMega["viewModeTarget"]>>,
     sample: ViewModeSample,
-    source: "cloud" | "station" | "read",
-    timedAtSend?: ViewModeSample,
+    station?: ViewModeStationReceipt,
     receivedAtMs: number | null = null,
   ): boolean {
     const sn = target.device.sn;
     const previous = this.viewModes.get(sn);
-    const next = nextViewMode(target.key, previous, sample, source, timedAtSend);
+    const next = nextViewMode(target.key, previous, sample, station);
     if (!next) return false;
     this.viewModes.set(sn, next);
     if (previous?.key !== next.key || previous.raw !== next.raw)
       this.applyRealtimeState(sn, { [VIEW_MODE_STATE]: next.raw }, "hub_report", receivedAtMs);
     return true;
+  }
+
+  /** The next session can report an unobserved change, while cloud remains lower authority. */
+  private resetViewModeWatermarks(stationSn: string): void {
+    for (const [sn, state] of this.viewModes) {
+      if (state.stationSn === stationSn && state.timed) this.viewModes.set(sn, { ...state, timed: undefined });
+    }
   }
 
   private clearViewMode(sn: string): void {
@@ -1945,7 +1959,6 @@ export class EufyMega extends EventEmitter {
       account === this.mega.auth?.userId &&
       target.key === this.findViewModeTarget(sn)?.key;
     const read: { status: ViewModeReadFailure | "matched" } = { status: "unavailable" };
-    let timedAtSend: ViewModeSample | undefined;
     let attempted = false;
     let receipt: CommandReceipt;
     try {
@@ -1953,15 +1966,14 @@ export class EufyMega extends EventEmitter {
         intent: { isCurrent: current },
         onSent: () => {
           attempted = true;
-          timedAtSend = this.viewModes.get(sn)?.timed;
         },
         onInformation: ({ frame }) => {
           if (!current()) return;
-          const sample = this.viewModeReads.get(frame)?.get(target.key);
-          if (sample === undefined) read.status = "missing";
-          else if (sample === "inconsistent") read.status = "inconsistent";
-          else if (!this.acceptViewMode(target, sample, "read", timedAtSend)) read.status = "stale";
-          else read.status = sample.raw === String(cmd.payload.video_type) ? "matched" : "different";
+          const report = this.viewModeReads.get(frame)?.get(target.key);
+          if (report === undefined) read.status = "missing";
+          else if (report === "inconsistent") read.status = "inconsistent";
+          else if (!this.acceptViewMode(target, report.sample, report.station)) read.status = "stale";
+          else read.status = report.sample.raw === String(cmd.payload.video_type) ? "matched" : "different";
         },
       });
     } catch (error) {

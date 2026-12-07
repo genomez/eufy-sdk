@@ -961,8 +961,8 @@ export class Device {
    * Synchronous shape classification for the held security recording-quality parameter only.
    * No values, computed keys, identities, ages or exception text are returned. Holder and payload
    * objects are proxy-guarded and inspected through own data descriptors; unsafe structures refuse.
-   * Finite foreign passthroughs and the declared zero holder require producer-coherent own names;
-   * their payloads are not inspected. Canonical recording-quality slots remain strictly guarded.
+   * Finite foreign passthroughs and declared internal holders require producer-coherent own names.
+   * Their payloads are skipped. Canonical recording-quality slots remain strictly guarded.
    * Primitive mode conversion follows the retained decoder mechanically, without changing it.
    */
   getCachedParameterShape(paramType: number): CachedParameterShapeEvidence {
@@ -981,10 +981,21 @@ export class Device {
             typeof name !== "string" ||
             name !== key ||
             key === "recordingQuality" ||
-            key === `${UNKNOWN_PARAM_PREFIX}${paramType}` ||
-            this.specByParam.has(id)
+            key === `${UNKNOWN_PARAM_PREFIX}${paramType}`
           )
             throw new ShapeRefusal("holder-invalid-field");
+          if (this.specByParam.has(id)) {
+            if (Number.isSafeInteger(id) && id < 0) {
+              const spec = shapeMetadataField(this.specByParam.get(id), "spec");
+              if (
+                this.specByName.get(key) === spec &&
+                shapeMetadataField(spec, "paramType") === id &&
+                shapeMetadataField(spec, "name") === key
+              )
+                continue;
+            }
+            throw new ShapeRefusal("holder-invalid-field");
+          }
           const definition = this.withheld.has(id) ? { slot: "missing" as const } : shapeSlot(SECURITY_PARAMS, `${id}`);
           if (definition.slot === "missing") {
             if (key !== `${UNKNOWN_PARAM_PREFIX}${id}`) throw new ShapeRefusal("holder-invalid-field");

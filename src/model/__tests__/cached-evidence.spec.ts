@@ -7,7 +7,7 @@ import type {
   PropertyValue,
   ResolvedDevice,
 } from "../types.js";
-import { CAMERA_MEMBERS } from "../capabilities/camera.js";
+import { CAMERA_MEMBERS, VIEW_MODE_STATE } from "../capabilities/camera.js";
 import { SECURITY_PARAMS } from "../param-dictionary.js";
 
 const serial = "T8000P0000000000";
@@ -300,6 +300,25 @@ function trapProxy(revoked = false) {
 
 describe("held recording-quality shape", () => {
   beforeEach(() => vi.restoreAllMocks());
+
+  it("inspects T8425 recording quality alongside its declared internal View Mode state", () => {
+    const device = Device.fromRecord(serial, {
+      model: "T8425",
+      parentSn: "fixture-station",
+      params: { 2731: quality({ cur_mode: 0, mode_0: { quality: 2 } }) },
+    });
+    device.setStationContext({ stationModel: "T9000", channelIsUnambiguous: true });
+    const before = device.getCachedParameterShape(2731);
+    assertShape(before, { status: "inspected", qualityDomain: "in-domain" });
+    expect(device.applyParams({ [VIEW_MODE_STATE]: "12" })).toEqual(["viewMode"]);
+    expect(device.getCachedParameterShape(2731)).toEqual(before);
+
+    internals(device).state.set("alias", { name: "alias", paramType: VIEW_MODE_STATE, value: 12, ts: 0 });
+    assertShape(device.getCachedParameterShape(2731), {
+      status: "inspection-refused",
+      refusal: "holder-invalid-field",
+    });
+  });
 
   it.each([
     ["0", 0, "single"],

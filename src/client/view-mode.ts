@@ -40,34 +40,44 @@ export function viewModeSample(raw: string, producerSeconds: unknown): ViewModeS
 export interface ViewModeState {
   readonly key: string;
   readonly raw: string;
-  readonly station: boolean;
-  readonly timed?: ViewModeSample;
+  readonly stationSn?: string;
+  readonly timed?: { producerTimeMs: number; receivedAtMonotonicMs: number };
 }
 
-/** Cloud seeds the value. Passive untimed station rows cannot replace a timed value. */
+export interface ViewModeStationReceipt {
+  readonly stationSn: string;
+  readonly receivedAtMonotonicMs: number;
+  readonly readIssuedAtMonotonicMs?: number;
+}
+
+/** Only a station read issued after the timed sample was received can supersede it with untimed data. */
 export function nextViewMode(
   key: string,
   previous: ViewModeState | undefined,
   sample: ViewModeSample,
-  source: "cloud" | "station" | "read",
-  timedAtSend?: ViewModeSample,
+  station?: ViewModeStationReceipt,
 ): ViewModeState | undefined {
   const current = previous?.key === key ? previous : undefined;
   const timed = current?.timed;
-  if (source === "cloud" && current?.station) return;
-  if (source !== "cloud" && timed) {
-    const time = sample.producerTimeMs;
+  const time = sample.producerTimeMs;
+  if (!station && current?.stationSn) return;
+  if (station && timed) {
     if (time === undefined) {
-      if (source !== "read" || (timed !== timedAtSend && sample.raw !== current?.raw)) return;
-    } else if (time <= timed.producerTimeMs!) {
-      if (time < timed.producerTimeMs! || sample.raw !== current?.raw) return;
+      const issued = station.readIssuedAtMonotonicMs;
+      if (issued === undefined || issued <= timed.receivedAtMonotonicMs || station.receivedAtMonotonicMs < issued)
+        return;
+    } else if (time <= timed.producerTimeMs) {
+      if (time < timed.producerTimeMs || sample.raw !== current?.raw) return;
       return current;
     }
   }
   return {
     key,
     raw: sample.raw,
-    station: source !== "cloud",
-    timed: source !== "cloud" && sample.producerTimeMs !== undefined ? sample : timed,
+    stationSn: station?.stationSn,
+    timed:
+      station && time !== undefined
+        ? { producerTimeMs: time, receivedAtMonotonicMs: station.receivedAtMonotonicMs }
+        : timed,
   };
 }

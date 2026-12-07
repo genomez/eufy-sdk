@@ -303,6 +303,55 @@ describe("RtcCommandRouter", () => {
     },
   );
 
+  it("retains an acknowledged View Mode write when the deadline interrupts its information read", async () => {
+    vi.useFakeTimers();
+    const { router, sessions } = makeRouter({
+      commandTimeoutMs: 100,
+      ackTimeoutMs: 8_000,
+      channelPayloadTargetAllowed: () => true,
+    });
+    try {
+      const leasePromise = router.sessionFor(SN);
+      await vi.advanceTimersByTimeAsync(0);
+      const lease = await leasePromise;
+      try {
+        const session = sessions[0]!;
+        session.behaviour = "silent";
+        const onInformation = vi.fn();
+        const pending = router.dispatchCommandWithReceipt(
+          CAMERA,
+          {
+            kind: "set-channel-payload",
+            cmd: 6243,
+            channel: 2,
+            payload: { restore: 1, video_type: 12, transaction: String(Date.now()) },
+          },
+          { onInformation },
+        );
+        const result = expect(pending).resolves.toMatchObject({
+          status: "acknowledged",
+          sendAttempted: true,
+          effect: "unconfirmed",
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(session.sent).toHaveLength(1);
+        const write = parsePortalHeader(session.sent[0]!)!;
+        session.ackSegment(write.segment, 1350, 2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(session.sent).toHaveLength(2);
+        expect(parsePortalHeader(session.sent[1]!)).toMatchObject({ commandId: 1103 });
+        await vi.advanceTimersByTimeAsync(100);
+        await result;
+        expect(onInformation).not.toHaveBeenCalled();
+      } finally {
+        lease.release();
+      }
+    } finally {
+      router.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects View Mode at the router even if the injected channel rule allows a different camera model", async () => {
     const { router, sessions } = makeRouter({
       findDevice: (sn) => (sn === CAMERA ? { ...camera, model: "T8416" } : sn === SN ? station : undefined),

@@ -1507,6 +1507,7 @@ export class RtcCommandRouter {
             },
             false,
             (receipt) => {
+              if (viewMode && receipt.status === "acknowledged") acknowledged = {};
               observer?.response(receipt);
               options.onResponse?.(receipt);
             },

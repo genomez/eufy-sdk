@@ -7,9 +7,10 @@ import {
   PortalLinkType,
   type PortalResponse,
 } from "../../transport/rtc/portal-packet.js";
-import type { RtcCommandRouter } from "../../transport/rtc/command-router.js";
+import type { RtcCommandRouter, RtcCommandRouterDeps } from "../../transport/rtc/command-router.js";
 import type { DeviceRegistry, DeviceRegistryDeps } from "../device-registry.js";
 import { EufyMega } from "../eufy-mega.js";
+import type { RtcReportIdentity } from "../rtc-late-contrary.js";
 
 const camera = "fixture-camera";
 const sibling = "fixture-sibling";
@@ -36,7 +37,7 @@ function fixture(model = "T8425", parent = "T9000") {
   const inner = client as unknown as {
     registry: DeviceRegistry;
     rtc: RtcCommandRouter;
-    onRtcFrame: (station: string, frame: PortalResponse, identity?: { readGeneration: number }) => void;
+    onRtcFrame: (station: string, frame: PortalResponse, identity: RtcReportIdentity) => void;
   };
   const devices = [
     { sn: hub, model: parent, params: {}, raw: { device_type: 27 } },
@@ -46,19 +47,31 @@ function fixture(model = "T8425", parent = "T9000") {
   Object.assign(inner.registry, { devices });
   vi.spyOn(client.api, "getDeviceParamList").mockResolvedValue({ params: [] });
   vi.spyOn(inner.rtc, "informationFrameReceivedAtMs").mockReturnValue(now);
-  const deliver = (data: unknown, outer = 1103, readGeneration?: number) => {
+  let sequence = 0;
+  const deliver = (data: unknown, outer = 1103, readIssuedAtMonotonicMs?: number) => {
     const body = Buffer.from(JSON.stringify(data));
     const frame = parsePortalPacket(
       Buffer.concat([buildPortalHeader(outer, body.length, 255, 0), body]),
       PortalLinkType.NOTIFY,
     )!;
-    inner.onRtcFrame(hub, frame, readGeneration === undefined ? undefined : { readGeneration });
+    inner.onRtcFrame(hub, frame, {
+      sessionGeneration: 1,
+      sequence: ++sequence,
+      receivedAtMonotonicMs: sequence * 10,
+      readGeneration: readIssuedAtMonotonicMs === undefined ? undefined : sequence,
+      readIssuedAtMonotonicMs,
+    });
     return frame;
   };
   const cloud = (raw: string) => {
     (inner.registry as unknown as DeviceRegistryDeps).onCloudEvidence!(camera, { [param]: raw }, {}, now);
   };
-  return { client, inner, deliver, cloud };
+  const lifecycle = (
+    inner.rtc as unknown as {
+      deps: Pick<RtcCommandRouterDeps, "onSessionReplaced" | "onSessionClosed">;
+    }
+  ).deps;
+  return { client, inner, deliver, cloud, lifecycle };
 }
 
 function row(value: unknown, channel = 2) {
@@ -112,6 +125,46 @@ it("honors timed flat and wrapped rows and clears state for an unknown mode", as
   expect(device.getPropertyValue("viewMode")).toBeUndefined();
 });
 
+it.each(["onSessionReplaced", "onSessionClosed"] as const)(
+  "recovers an app change after %s and keeps older cloud values below station state",
+  async (event) => {
+    const { client, cloud, deliver, lifecycle } = fixture();
+    cloud("0");
+    const device = await client.getDevice(camera);
+    deliver({ db_bypass_str: [{ ...row("MTI="), update_time: seconds }] });
+    lifecycle[event]?.(sibling);
+    deliver({ params: [row(0)] });
+    expect(device.getPropertyValue("viewMode")).toBe(12);
+
+    lifecycle[event]?.(hub);
+    cloud("0");
+    expect(device.getPropertyValue("viewMode")).toBe(12);
+    deliver({ params: [row(0)] });
+    cloud("12");
+    expect(device.getPropertyValue("viewMode")).toBe(0);
+  },
+);
+
+it("recovers after a missing ACK only from an untimed read requested after the timed report", async () => {
+  const { client, inner, cloud, deliver } = fixture();
+  cloud("0");
+  const device = await client.getDevice(camera);
+  deliver({ db_bypass_str: [{ ...row("MA=="), update_time: seconds }] });
+  vi.spyOn(inner.rtc, "dispatchCommandWithReceipt").mockImplementation(async (_sn, _command, options) => {
+    options?.onSent?.(now);
+    throw new Error("RTC command ACK timed out; outcome unknown");
+  });
+  await expect(client.setProperty(camera, "viewMode", 12)).rejects.toMatchObject({ code: "command_ack_timeout" });
+
+  deliver({ params: [row(12)] }, 1103, 5);
+  expect(device.getPropertyValue("viewMode")).toBe(0);
+  deliver({ params: [row(12)] }, 1103, 25);
+  expect(device.getPropertyValue("viewMode")).toBe(12);
+  deliver({ params: [row(0)] });
+  cloud("0");
+  expect(device.getPropertyValue("viewMode")).toBe(12);
+});
+
 it.each([
   ["T8416", "T9000"],
   ["T8214", "T9000"],
@@ -142,7 +195,7 @@ it("writes through the regular property setter and requires a matching read", as
       });
       options?.onSent?.(now);
       options?.onInformation?.({
-        frame: deliver({ params: [row(12)] }, 1103, 1),
+        frame: deliver({ params: [row(12)] }, 1103, 15),
         notificationCorrelation: "temporal-only",
       });
       return ack;
@@ -155,6 +208,18 @@ it("writes through the regular property setter and requires a matching read", as
   deliver({ params: [row(0)] });
   deliver({ db_bypass_str: [{ ...row("MA=="), update_time: seconds }] });
   expect((await client.getDevice(camera)).getPropertyValue("viewMode")).toBe(12);
+});
+
+it("reports unavailable read-back after a good ACK and preserves the last report", async () => {
+  const { client, inner, cloud } = fixture();
+  cloud("0");
+  vi.spyOn(inner.rtc, "dispatchCommandWithReceipt").mockResolvedValue(ack);
+  await expect(client.setProperty(camera, "viewMode", 12)).rejects.toMatchObject({
+    code: "view_mode_unconfirmed",
+    readStatus: "unavailable",
+    sendAttempted: true,
+  });
+  expect((await client.getDevice(camera)).getPropertyValue("viewMode")).toBe(0);
 });
 
 it.each([
@@ -182,7 +247,7 @@ it.each([
   vi.spyOn(inner.rtc, "dispatchCommandWithReceipt").mockImplementation(async (_sn, _command, options) => {
     options?.onSent?.(now);
     if (readStatus === "stale") deliver({ db_bypass_str: [{ ...row("MA=="), update_time: seconds + 1 }] });
-    options?.onInformation?.({ frame: deliver(data, 1103, 1), notificationCorrelation: "temporal-only" });
+    options?.onInformation?.({ frame: deliver(data, 1103, 5), notificationCorrelation: "temporal-only" });
     return ack;
   });
   await expect(client.setProperty(camera, "viewMode", 12)).rejects.toMatchObject({
