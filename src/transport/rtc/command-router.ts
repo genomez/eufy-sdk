@@ -98,6 +98,7 @@ import type { FfmpegLevel } from "../ffmpeg.js";
 import type { MediaProvider, LiveStreamConsumer } from "../../core/contracts.js";
 
 import { buildRtcControlPacket, rtcCommandIds, rtcCommandRoutable } from "./control-command.js";
+import { isViewModeWriteTarget, VIEW_MODE_PARAM } from "./view-mode-command.js";
 import { PORTAL_STATION_CHANNEL } from "./commands.js";
 import { collectStorageCandidate } from "./storage-candidate.js";
 import {
@@ -194,7 +195,7 @@ export interface RtcCommandRouterDeps {
   scalarParamAllowed?: (param: number) => boolean;
   /** Verified target and channel ownership for ordinary int-plus-string control. */
   intStringTargetAllowed?: (device: EufyDevice, station: EufyDevice, channel: number) => boolean;
-  channelPayloadTargetAllowed?: (device: EufyDevice, station: EufyDevice, channel: number) => boolean;
+  channelPayloadTargetAllowed?: (device: EufyDevice, station: EufyDevice, channel: number, cmd: number) => boolean;
   recordings?: RecordingPolicy;
   /** Cache-only lifecycle, correction and topology checks, repeated before send and commit. */
   recordingsAllowed?: (scope: RecordingReadScope) => boolean;
@@ -1371,7 +1372,12 @@ export class RtcCommandRouter {
     if (intStringControl && !this.deps.intStringTargetAllowed?.(dev, station, channel))
       throw new Error("RTC int-string command requires a verified target");
     const channelPayload = cmd.kind === "set-channel-payload";
-    if (channelPayload && !this.deps.channelPayloadTargetAllowed?.(dev, station, channel))
+    const viewMode = channelPayload && cmd.cmd === VIEW_MODE_PARAM;
+    const channelPayloadAllowed = (device: EufyDevice, parent: EufyDevice) =>
+      !channelPayload ||
+      ((!viewMode || (device.sn !== parent.sn && isViewModeWriteTarget(device.model, parent.model))) &&
+        this.deps.channelPayloadTargetAllowed?.(device, parent, channel, cmd.cmd) === true);
+    if (!channelPayloadAllowed(dev, station))
       throw new Error("RTC channel payload requires a verified target");
     const passiveReadback = commandObservation(cmd)?.passiveReadback === true;
     const identity = this.deps.identity();
@@ -1393,7 +1399,7 @@ export class RtcCommandRouter {
         !RtcCommandRouter.claimsDevice(currentStation) ||
         (currentMember?.admin_user_id || currentIdentity.userId) !== adminUserId ||
         (intStringControl && !this.deps.intStringTargetAllowed?.(currentDevice, currentStation, channel)) ||
-        (channelPayload && !this.deps.channelPayloadTargetAllowed?.(currentDevice, currentStation, channel)) ||
+        !channelPayloadAllowed(currentDevice, currentStation) ||
         (stationSn !== sn &&
           cmd.kind !== "set-payload" &&
           cmd.kind !== "set-json" &&
@@ -1503,6 +1509,7 @@ export class RtcCommandRouter {
               observer?.response(receipt);
               options.onResponse?.(receipt);
             },
+            viewMode,
           );
         },
       });
@@ -3235,6 +3242,7 @@ export class RtcCommandRouter {
     onSend: () => void,
     bounded = false,
     onResponse?: (receipt: CommandReceipt) => void,
+    requireCommandAck = false,
   ): Promise<void> {
     signal.throwIfAborted();
     if (this.sessions.get(sn) !== st || !st.session.isConnected)
@@ -3312,6 +3320,7 @@ export class RtcCommandRouter {
         }
         const acknowledgement = linkType === 1 && p.commandId === outerCmd && p.isResponse === 1;
         const notification =
+          !requireCommandAck &&
           outerCmd === PORTAL_CMD_CONTROL_PAYLOAD &&
           linkType === 3 &&
           p.commandId === PORTAL_CMD_NOTIFY_PAYLOAD &&

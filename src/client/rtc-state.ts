@@ -6,6 +6,7 @@ import { stationOf } from "../transport/p2p/station-channels.js";
 import { RtcCommandRouter } from "../transport/rtc/command-router.js";
 import { informationPayload, wrappedInformationPayload } from "../transport/rtc/camera-info.js";
 import { PortalLinkType, type PortalResponse } from "../transport/rtc/portal-packet.js";
+import { VIEW_MODE_PARAM } from "../transport/rtc/view-mode-command.js";
 import type { DeviceRegistry } from "./device-registry.js";
 import { STATION_PRIVACY_PARAM, type StationPrivacyReport } from "./state-evidence.js";
 
@@ -39,8 +40,8 @@ function statePayload(frame: PortalResponse): Record<string, unknown> | undefine
   return wrappedInformationPayload(frame);
 }
 
-/** T9000 sends privacy changes as flat station notifications as well as camera information replies. */
-function flatPrivacyPayload(frame: PortalResponse): Record<string, unknown> | undefined {
+/** T9000 also sends setting changes as flat station notifications. */
+function flatSettingPayload(frame: PortalResponse): Record<string, unknown> | undefined {
   if (
     frame.commandId !== 1351 ||
     frame.cmd !== 1103 ||
@@ -68,10 +69,11 @@ export function rtcStateParameters(
   frame: PortalResponse,
   registry: Pick<DeviceRegistry, "list" | "serialForFrame" | "capabilitiesForDevice">,
   observe?: (owner: string, id: number, raw: string, normalized: string, privacy?: StationPrivacyReport) => void,
+  observeViewMode?: (owner: string, raw: string, key: "params" | "db_bypass_str", producerSeconds: unknown) => void,
 ): Map<string, Record<number, string>> {
   const updates = new Map<string, Record<number, string>>();
   const qualified = statePayload(frame);
-  const payload = qualified ?? flatPrivacyPayload(frame);
+  const payload = qualified ?? flatSettingPayload(frame);
   if (!payload) return updates;
   const devices = registry.list();
   const station = devices.find((device) => device.sn === stationSn);
@@ -81,10 +83,12 @@ export function rtcStateParameters(
   for (const key of ["params", "db_bypass_str"] as const) {
     if (!Array.isArray(payload[key])) continue;
     for (const entry of payload[key]) {
+      if (!entry || typeof entry !== "object") continue;
       const param = entry as Record<string, unknown>;
       const id = param.param_type as number;
       if (!Number.isSafeInteger(id) || id < 0) continue;
-      if (!qualified && (key !== "db_bypass_str" || id !== STATION_PRIVACY_PARAM)) continue;
+      const probeRow = id === VIEW_MODE_PARAM && observeViewMode && (qualified || key === "db_bypass_str");
+      if (!qualified && !probeRow && (key !== "db_bypass_str" || id !== STATION_PRIVACY_PARAM)) continue;
       const serials = [param.device_sn, param.dev_sn].filter((value) => value !== undefined);
       if (serials.some((value) => typeof value !== "string" || !owners.has(value)) || new Set(serials).size > 1)
         continue;
@@ -102,6 +106,12 @@ export function rtcStateParameters(
       if (channel !== undefined && (!channelOwner || (serial !== undefined && serial !== channelOwner))) continue;
       const owner = serial ?? channelOwner;
       if (!owner || !owners.has(owner)) continue;
+      if (probeRow && owner !== stationSn) {
+        const scalar = key === "params" || typeof param.param_value === "number";
+        const raw = parameterValue(param.param_value, !scalar);
+        if (raw !== undefined) observeViewMode(owner, raw, key, param.update_time);
+      }
+      if (!qualified && id === VIEW_MODE_PARAM) continue;
       const stationPrivacy =
         (key === "db_bypass_str" || periodic) &&
         id === STATION_PRIVACY_PARAM &&

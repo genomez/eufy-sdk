@@ -2,6 +2,7 @@ import { buildIntStringCommandBody } from "../p2p/codec.js";
 import { buildDirectBinaryBody } from "../p2p/write-commands.js";
 import type { Command } from "../../core/contracts.js";
 import { buildPortalHeader } from "./portal-packet.js";
+import { isViewModeValue, VIEW_MODE_PARAM } from "./view-mode-command.js";
 
 /** Command intents carried by the RTC portal control channel. */
 export const RTC_CONTROL_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set([
@@ -52,16 +53,24 @@ export function rtcCommandRoutable(cmd: Command): cmd is RtcControlCommand {
   if (id === undefined || !Number.isInteger(id) || id < 0 || id > 65535) return false;
   if (cmd.kind === "set-param" && cmd.form === "int-string") return false;
   if (cmd.kind === "set-json-raw") return false;
-  if (cmd.kind === "set-channel-payload")
+  if (cmd.kind === "set-channel-payload") {
+    if (!Number.isInteger(cmd.channel) || cmd.channel < 0 || cmd.channel >= 255) return false;
+    if (id === VIEW_MODE_PARAM)
+      return (
+        Object.keys(cmd.payload).length === 3 &&
+        ["restore", "video_type", "transaction"].every((key) => Object.hasOwn(cmd.payload, key)) &&
+        cmd.payload.restore === 1 &&
+        isViewModeValue(cmd.payload.video_type) &&
+        typeof cmd.payload.transaction === "string" &&
+        /^\d{13}$/.test(cmd.payload.transaction)
+      );
     return (
       id === 6250 &&
-      Number.isInteger(cmd.channel) &&
-      cmd.channel >= 0 &&
-      cmd.channel < 255 &&
       Object.keys(cmd.payload).length === 1 &&
       Object.hasOwn(cmd.payload, "switch") &&
       (cmd.payload.switch === 0 || cmd.payload.switch === 1)
     );
+  }
   if (cmd.kind === "p2p-int-string")
     return (
       (T9000_VERIFIED_CONTROL_LAYOUTS["int-string"] as readonly number[]).includes(id) &&

@@ -179,6 +179,7 @@ export interface DeviceRegistryDeps {
     params: Readonly<Record<number, string>>,
     times: Readonly<Record<number, number>>,
     receivedAtMs: number,
+    reportedTimes?: Readonly<Record<number, number>>,
   ) => void;
   /** Actual cloud parameter receipt, independent of vendor freshness timestamps. */
   onCloudParams?: (device: string, params: Readonly<Record<number, string>>) => void;
@@ -701,11 +702,12 @@ export class DeviceRegistry {
         const live = await this.mega.getDeviceParamList<{ params?: RawParam[] }>(sn);
         mergeParams(live.params, params, paramUpdatedAt);
         const received: Record<number, string> = {};
-        mergeParams(live.params, received, {});
+        const reportedTimes: Record<number, number> = {};
+        mergeParams(live.params, received, reportedTimes);
         if (Object.keys(received).length) {
           const receivedAtMs = Date.now();
           this.onCloudParams?.(sn, received);
-          this.onCloudEvidence?.(sn, received, paramUpdatedAt, receivedAtMs);
+          this.onCloudEvidence?.(sn, received, paramUpdatedAt, receivedAtMs, reportedTimes);
         }
       } catch (error) {
         if (error instanceof SessionExpiredError) throw error;

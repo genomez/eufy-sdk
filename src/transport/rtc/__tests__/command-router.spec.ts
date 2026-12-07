@@ -5,7 +5,7 @@ import type { EufyDevice } from "../../../core/types.js";
 import { observeCommand } from "../../../core/contracts.js";
 import { RtcCommandRouter, type RtcCommandRouterDeps } from "../command-router.js";
 import type { RtcSession, RtcSessionOptions } from "../session.js";
-import { buildPortalHeader, parsePortalHeader, PORTAL_HEADER_LENGTH, PortalLinkType } from "../portal-packet.js";
+import { buildPortalHeader, buildPortalPacket, parsePortalHeader, PORTAL_HEADER_LENGTH, PortalLinkType } from "../portal-packet.js";
 import { PORTAL_CMD_SET_PAYLOAD, PORTAL_STATION_CHANNEL } from "../commands.js";
 
 /** A stand-in for RtcSession: comes up on connect(), answers every send with a 1350 ACK unless told not to. */
@@ -212,6 +212,70 @@ describe("RtcCommandRouter", () => {
       }),
     ]);
     router.close();
+  });
+
+  it.each([0, 12])("serializes View Mode %i with ordinary station writes and waits for the command ACK", async (value) => {
+    const { router, sessions } = makeRouter({
+      channelPayloadTargetAllowed: (_device, _station, channel, id) => channel === 2 && id === 6243,
+      ackTimeoutMs: 2000,
+    });
+    const lease = await router.sessionFor(SN);
+    const session = sessions[0]!;
+    session.behaviour = "silent";
+    const response = vi.fn();
+    const payload = { restore: 1, video_type: value, transaction: String(Date.now()) };
+    const command = { kind: "set-channel-payload" as const, cmd: 6243, channel: 2, payload };
+    try {
+      for (const invalid of [
+        { ...payload, video_type: 2 },
+        { ...payload, transaction: Date.now() },
+        { ...payload, restore: 0 },
+        { ...payload, extra: true },
+      ]) {
+        await expect(router.dispatchCommand(CAMERA, { ...command, payload: invalid })).rejects.toThrow(/not routable/);
+      }
+      const work = Promise.all([
+        router.dispatchCommandWithReceipt(CAMERA, command, { onResponse: response }),
+        router.dispatchCommand(SN, arming(1)),
+      ]);
+      await vi.waitFor(() => expect(session.sent).toHaveLength(1));
+      const [request] = session.sent;
+      const { segment } = parsePortalHeader(request!)!;
+      expect(request).toEqual(buildPortalPacket({
+        commandId: 1350, channel: 2, segment,
+        payload: { account_id: (station.raw as { member: { admin_user_id: string } }).member.admin_user_id,
+          cmd: 6243, mChannel: 2, mValue3: 0, payload },
+      }));
+      session.emit("commandData", buildPortalPacket({
+        commandId: 1351, channel: 2, segment, payload: { cmd: 6243, payload: {} },
+      }), PortalLinkType.NOTIFY);
+      session.ackSegment(segment, 1350, 3);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(response).not.toHaveBeenCalled();
+      expect(session.sent).toHaveLength(1);
+      session.ackSegment(segment, 1350, 2);
+      await vi.waitFor(() => expect(session.sent).toHaveLength(2));
+      session.ackSegment(parsePortalHeader(session.sent[1]!)!.segment, 1350, 255);
+      await expect(work).resolves.toEqual([expect.objectContaining({ status: "acknowledged" }), undefined]);
+      expect(response).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        status: "acknowledged", responseLatencyMs: expect.any(Number),
+      }));
+    } finally {
+      lease.release();
+      router.close();
+    }
+  });
+
+  it("rejects View Mode at the router even if the injected channel rule allows a different camera model", async () => {
+    const { router, sessions } = makeRouter({
+      findDevice: (sn) => sn === CAMERA ? { ...camera, model: "T8416" } : sn === SN ? station : undefined,
+      channelPayloadTargetAllowed: () => true,
+    });
+    await expect(router.dispatchCommand(CAMERA, {
+      kind: "set-channel-payload", cmd: 6243, channel: 2,
+      payload: { restore: 1, video_type: 12, transaction: String(Date.now()) },
+    })).rejects.toThrow(/verified target/);
+    expect(sessions).toHaveLength(0);
   });
 
   it("routes an attached-device JSON intent through its parent's session and member identity", async () => {
