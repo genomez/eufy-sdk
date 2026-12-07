@@ -787,10 +787,10 @@ export class DeviceRegistry {
    * What lands here outranks the cloud half in {@link record}, and stays there until
    * {@link retireRealtimeParams} says the cloud has moved that id itself.
    */
-  applyRealtimeParams(sn: string, params: Record<number, string>, receivedAtMs = Date.now()): void {
+  applyRealtimeParams(sn: string, params: Record<number, string>, receivedAtMs: number | null = Date.now()): void {
     if (!Object.keys(params).length) return;
     this.dpParams.set(sn, { ...this.dpParams.get(sn), ...params });
-    this.markSeen(sn, receivedAtMs);
+    if (receivedAtMs !== null) this.markSeen(sn, receivedAtMs);
     this.deviceCapsCache.delete(sn);
     const waiters = this.stateWaiters.get(sn);
     if (waiters) {

@@ -28,8 +28,7 @@ export const RTSP_PARAM = {
    * ids (1612), so its entry for this one says it is not a wire id at all.
    *
    * `1145 * 10` is a readable, currently-free number, NOT a reserved allocation — height buys nothing,
-   * the dictionary already holds real ids past 100000. It is the only synthetic id today; if a second is
-   * ever needed, reserve a stated band for them rather than copying this per-site choice.
+   * the dictionary already holds real ids past 100000. New internal projections use negative ids.
    */
   STREAM_URL: 11450,
   /**

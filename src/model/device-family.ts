@@ -133,6 +133,9 @@ export const isT8214OnT9000 = (model?: string, stationModel?: string): boolean =
 /** The exact camera and station models with verified station privacy. */
 export const isT8416OnT9000 = (model?: string, stationModel?: string): boolean =>
   model?.toUpperCase() === "T8416" && stationModel?.toUpperCase() === "T9000";
+/** The exact camera and station models with verified View Mode. */
+export const isT8425OnT9000 = (model?: string, stationModel?: string): boolean =>
+  model?.toUpperCase() === "T8425" && stationModel?.toUpperCase() === "T9000";
 /** Wired doorbell (DeviceType.DOORBELL). */
 export const isWiredDoorbell = (ctx: FamilyContext): boolean => ctx.deviceType === DeviceType.DOORBELL;
 

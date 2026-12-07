@@ -8,6 +8,7 @@ import {
   isIndoorPanTiltS350,
   isStation9000,
   isT8416OnT9000,
+  isT8425OnT9000,
 } from "../device-family.js";
 import { setScalar, setPayload, setJson, hasCapability } from "./access.js";
 import { cameraPowerTier } from "./battery.js";
@@ -26,6 +27,7 @@ export const CAMERA_CMD = {
   /** Camera on/off. switch is inverted: camera ON ⇒ 0, OFF ⇒ 1. */
   CAMERA_ENABLE: 1035,
   PRIVACY_MODE: 6250,
+  VIEW_MODE: 6243,
   /**
    * Camera status LED on/off — the "power/recording" indicator. The
    * app JS has a sibling param `1056` (`APP_CMD_LIVEVIEW_LED_SWITCH`) for the SAME UI "Status Light"
@@ -460,6 +462,16 @@ function powerCommand(on: boolean, ctx: CommandContext): Command {
 /** Camera and parent must both match the verified station privacy route. */
 function hasStationPrivacy(ctx: AvailabilityContext): boolean {
   return ctx.homeBaseAttached === true && isT8416OnT9000(ctx.model, ctx.stationModel);
+}
+
+/** Internal projections may use negative IDs, outside the device parameter space. */
+export const VIEW_MODE_STATE = -6243;
+
+/** Only an unambiguously addressed T8425 on its verified parent has this setting. */
+function hasViewMode(ctx: AvailabilityContext): boolean {
+  return (
+    ctx.homeBaseAttached === true && ctx.channelIsUnambiguous === true && isT8425OnT9000(ctx.model, ctx.stationModel)
+  );
 }
 
 /** A station privacy request writes one addressed command. Other transports keep their P2P burst. */
@@ -929,6 +941,27 @@ export const CAMERA_MEMBERS = {
     provenance: "verified",
     description: "Privacy mode (6250). A T8416 attached to T9000 reports the effective switch state.",
     write: (v, ctx) => privacyCommand(asBool(v), ctx),
+  },
+  /** Ordered station observations give 6243 its View Mode meaning on this model. */
+  viewMode: {
+    param: VIEW_MODE_STATE,
+    type: "enum",
+    kind: "enum",
+    enumValues: { 0: "Single View", 12: "Dual View" },
+    requiresRead: true,
+    available: hasViewMode,
+    provenance: "verified",
+    description: "View Mode for a T8425 attached to HomeBase S1.",
+    coerce: (raw) => (raw === "0" ? 0 : raw === "12" ? 12 : undefined),
+    write: (value, ctx) => {
+      if (value !== 0 && value !== 12) throw new RangeError("Invalid View Mode");
+      return {
+        kind: "set-channel-payload",
+        cmd: CAMERA_CMD.VIEW_MODE,
+        channel: ctx.channel,
+        payload: { restore: 1, video_type: value, transaction: String(Date.now()) },
+      };
+    },
   },
   /**
    * The same status LED is reported under 1045 on ordinary cameras and 1716 on video doorbells. The

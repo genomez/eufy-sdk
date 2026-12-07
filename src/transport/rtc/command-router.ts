@@ -1067,6 +1067,7 @@ export class RtcCommandRouter {
       execution?: CommandExecutionContext;
       intent?: { replacementKey?: string; isCurrent?: () => boolean };
       onResponse?: (receipt: CommandReceipt) => void;
+      onInformation?: (information: InformationRefreshResult) => void;
     } = {},
   ): Promise<CommandReceipt> {
     this.preemptRecordingReads(this.deps.findDevice(sn)?.stationSn || sn);
@@ -1335,6 +1336,7 @@ export class RtcCommandRouter {
       onSent?: (sentAtMs: number) => void;
       intent?: { replacementKey?: string; isCurrent?: () => boolean };
       onResponse?: (receipt: CommandReceipt) => void;
+      onInformation?: (information: InformationRefreshResult) => void;
     } = {},
   ): Promise<CommandReceipt> {
     const owner = this.workOwner(this.deps.findDevice(sn)?.stationSn || sn);
@@ -1377,8 +1379,7 @@ export class RtcCommandRouter {
       !channelPayload ||
       ((!viewMode || (device.sn !== parent.sn && isViewModeWriteTarget(device.model, parent.model))) &&
         this.deps.channelPayloadTargetAllowed?.(device, parent, channel, cmd.cmd) === true);
-    if (!channelPayloadAllowed(dev, station))
-      throw new Error("RTC channel payload requires a verified target");
+    if (!channelPayloadAllowed(dev, station)) throw new Error("RTC channel payload requires a verified target");
     const passiveReadback = commandObservation(cmd)?.passiveReadback === true;
     const identity = this.deps.identity();
     if (!identity) throw new Error("RTC command cannot run: not logged in");
@@ -1466,7 +1467,7 @@ export class RtcCommandRouter {
           assertOwner();
           if (options.intent?.isCurrent?.() === false) throw new StationWorkError("superseded_before_send");
           if (Date.now() >= deadlineAtMs) throw new Error("RTC command timed out before send");
-          return this.sendAwaitAck(
+          await this.sendAwaitAck(
             stationSn,
             current,
             packet,
@@ -1511,6 +1512,18 @@ export class RtcCommandRouter {
             },
             viewMode,
           );
+          if (!viewMode || !options.onInformation || current.informationTainted) return;
+          // The paired information read stays in this station's write slot.
+          let information: InformationRefreshResult;
+          try {
+            assertOwner();
+            deadline.signal.throwIfAborted();
+            if (options.intent?.isCurrent?.() === false || this.sessions.get(stationSn) !== current) return;
+            information = await this.readInformation(current, adminUserId, current.seg.next(), deadline.signal);
+          } catch {
+            return;
+          }
+          if (this.informationResultCurrent(stationSn, information)) options.onInformation(information);
         },
       });
       await untilAborted(Promise.race([run, successfulAck.promise]), deadline.signal);

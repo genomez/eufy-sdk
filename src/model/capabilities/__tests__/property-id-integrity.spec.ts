@@ -38,6 +38,7 @@ const KNOWN_IDS = new Set<number>([
  * is built from rather than ungrounded. Each such entry says so beneath itself.
  */
 const KNOWN_UNLISTED = new Map<number, string>([
+  [-6243, "camera.viewMode — ordered 6243 observations, separate from the dictionary's legacy boolean"],
   [
     1421,
     "light.lightSchedule — verified full config on T9000 only; kept out of the global dictionary to preserve published unknown_1421 retained state on other devices (diagnostics/t9000-command-encodings-20261114/COMMAND_STATUS.md)",

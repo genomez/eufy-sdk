@@ -204,6 +204,7 @@ describe("camera capability module", () => {
       "recordingQuality",
       "antiTheftDetection",
       "privacy",
+      "viewMode",
       "statusLed",
     ]);
   });

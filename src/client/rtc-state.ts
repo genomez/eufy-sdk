@@ -69,7 +69,7 @@ export function rtcStateParameters(
   frame: PortalResponse,
   registry: Pick<DeviceRegistry, "list" | "serialForFrame" | "capabilitiesForDevice">,
   observe?: (owner: string, id: number, raw: string, normalized: string, privacy?: StationPrivacyReport) => void,
-  observeViewMode?: (owner: string, raw: string, key: "params" | "db_bypass_str", producerSeconds: unknown) => void,
+  observeViewMode?: (owner: string, raw: string, producerSeconds: unknown) => void,
 ): Map<string, Record<number, string>> {
   const updates = new Map<string, Record<number, string>>();
   const qualified = statePayload(frame);
@@ -87,8 +87,8 @@ export function rtcStateParameters(
       const param = entry as Record<string, unknown>;
       const id = param.param_type as number;
       if (!Number.isSafeInteger(id) || id < 0) continue;
-      const probeRow = id === VIEW_MODE_PARAM && observeViewMode && (qualified || key === "db_bypass_str");
-      if (!qualified && !probeRow && (key !== "db_bypass_str" || id !== STATION_PRIVACY_PARAM)) continue;
+      const viewModeRow = id === VIEW_MODE_PARAM && observeViewMode && (qualified || key === "db_bypass_str");
+      if (!qualified && !viewModeRow && (key !== "db_bypass_str" || id !== STATION_PRIVACY_PARAM)) continue;
       const serials = [param.device_sn, param.dev_sn].filter((value) => value !== undefined);
       if (serials.some((value) => typeof value !== "string" || !owners.has(value)) || new Set(serials).size > 1)
         continue;
@@ -106,10 +106,10 @@ export function rtcStateParameters(
       if (channel !== undefined && (!channelOwner || (serial !== undefined && serial !== channelOwner))) continue;
       const owner = serial ?? channelOwner;
       if (!owner || !owners.has(owner)) continue;
-      if (probeRow && owner !== stationSn) {
+      if (viewModeRow && owner !== stationSn) {
         const scalar = key === "params" || typeof param.param_value === "number";
         const raw = parameterValue(param.param_value, !scalar);
-        if (raw !== undefined) observeViewMode(owner, raw, key, param.update_time);
+        observeViewMode(owner, raw ?? "", param.update_time);
       }
       if (!qualified && id === VIEW_MODE_PARAM) continue;
       const stationPrivacy =
