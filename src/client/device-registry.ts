@@ -180,6 +180,7 @@ export interface DeviceRegistryDeps {
     times: Readonly<Record<number, number>>,
     receivedAtMs: number,
     reportedTimes?: Readonly<Record<number, number>>,
+    rawParams?: readonly RawParam[],
   ) => void;
   /** Actual cloud parameter receipt, independent of vendor freshness timestamps. */
   onCloudParams?: (device: string, params: Readonly<Record<number, string>>) => void;
@@ -484,7 +485,7 @@ export class DeviceRegistry {
         mergeParams(raw.params, params, paramUpdatedAt);
         const receivedAtMs = Date.now();
         fresh.set(raw.device_sn, receivedAtMs);
-        shadow.push(() => this.onCloudEvidence?.(raw.device_sn, params, paramUpdatedAt, receivedAtMs));
+        shadow.push(() => this.onCloudEvidence?.(raw.device_sn, params, paramUpdatedAt, receivedAtMs, undefined, raw.params));
         const codec = resolveDevice({
           deviceType: raw.device_type,
           model: raw.device_model,
@@ -707,7 +708,7 @@ export class DeviceRegistry {
         if (Object.keys(received).length) {
           const receivedAtMs = Date.now();
           this.onCloudParams?.(sn, received);
-          this.onCloudEvidence?.(sn, received, paramUpdatedAt, receivedAtMs, reportedTimes);
+          this.onCloudEvidence?.(sn, received, paramUpdatedAt, receivedAtMs, reportedTimes, live.params);
         }
       } catch (error) {
         if (error instanceof SessionExpiredError) throw error;

@@ -50,9 +50,14 @@ import { RTC_CONTROL_COMMAND_KINDS, rtcCommandRoutable } from "../transport/rtc/
 import { RtcCommandRouter } from "../transport/rtc/command-router.js";
 import { VIEW_MODE_PARAM } from "../transport/rtc/view-mode-command.js";
 import {
+  newestViewModeSample,
   nextViewMode,
   ViewModeError,
+  ViewModeObservationError,
+  ViewModeObservations,
   viewModeSample,
+  type ViewModeObservation,
+  type ViewModeObservationRow,
   type ViewModeReadFailure,
   type ViewModeSample,
   type ViewModeStationReceipt,
@@ -875,16 +880,28 @@ export class EufyMega extends EventEmitter {
           const device = roster.find((entry) => entry.sn === sn);
           if (!device || this.viewModeTarget(device, roster, conflicts)?.key !== state.key) this.clearViewMode(sn);
         }
+        this.viewModeObservations.retain(
+          new Set(roster.flatMap((device) => this.viewModeTarget(device, roster, conflicts, true)?.key ?? [])),
+        );
         this.reconcileStationContexts();
         this.cameraHealthIngress?.roster(this.registry.list());
         this.reconcileFirmwareVersions();
       },
-      onCloudEvidence: (sn, params, times, receivedAtMs, reportedTimes = times) => {
+      onCloudEvidence: (sn, params, times, receivedAtMs, reportedTimes = times, rawParams) => {
         this.runShadow(() => this.evidenceOwner().captureCloud(sn, params, times, receivedAtMs));
         if (!Object.hasOwn(params, VIEW_MODE_PARAM)) return;
-        const target = this.findViewModeTarget(sn);
-        if (target)
-          this.acceptViewMode(target, viewModeSample(params[VIEW_MODE_PARAM]!, reportedTimes[VIEW_MODE_PARAM]));
+        const target = this.findViewModeTarget(sn, true);
+        if (target) {
+          for (const row of rawParams ?? []) {
+            if (row?.param_type !== VIEW_MODE_PARAM) continue;
+            const raw = row.param_value;
+            if (typeof raw !== "string" && typeof raw !== "number") continue;
+            const sample = viewModeSample(String(raw).trim(), row.update_time);
+            this.viewModeObservations.record(target.key, sample, "cloud_param", receivedAtMs);
+          }
+          if (target.select)
+            this.acceptViewMode(target, viewModeSample(params[VIEW_MODE_PARAM]!, reportedTimes[VIEW_MODE_PARAM]));
+        }
       },
       onCloudParams: (sn, params) => this.cameraHealthIngress?.params(sn, params, "cloud_params"),
       onError: (e, inventoryError) => this.reportError(e, "device_registry", inventoryError),
@@ -1297,7 +1314,7 @@ export class EufyMega extends EventEmitter {
     type PrivacyRow = StationPrivacyReport & { value: string };
     const timedPrivacyReports = new Map<string, PrivacyRow>();
     const untimedPrivacyReports = new Map<string, PrivacyRow>();
-    const viewModeRows = new Map<string, { key: string; samples: ViewModeSample[] }>();
+    const viewModeRows = new Map<string, { key: string; samples: ViewModeSample[]; selectSamples: ViewModeSample[] }>();
     if (rtcReportParameters(stationSn, frame, this.registry).size)
       this.scheduleReportRefresh(stationSn, false, identity);
     for (const [sn, params] of rtcStateParameters(
@@ -1310,12 +1327,14 @@ export class EufyMega extends EventEmitter {
         else if (privacy.changeTimeMs > (timedPrivacyReports.get(owner)?.changeTimeMs ?? 0))
           timedPrivacyReports.set(owner, { ...privacy, value: normalized });
       },
-      (owner, raw, producerSeconds) => {
-        const target = this.findViewModeTarget(owner);
+      (owner, raw, producerSeconds, observationOnly) => {
+        const target = this.findViewModeTarget(owner, true);
         if (target?.station.sn !== stationSn) return;
         let rows = viewModeRows.get(owner);
-        if (!rows) viewModeRows.set(owner, (rows = { key: target.key, samples: [] }));
-        rows.samples.push(viewModeSample(raw, producerSeconds));
+        if (!rows) viewModeRows.set(owner, (rows = { key: target.key, samples: [], selectSamples: [] }));
+        const sample = viewModeSample(raw, producerSeconds);
+        rows.samples.push(sample);
+        if (target.select && !observationOnly) rows.selectSamples.push(sample);
       },
     )) {
       let privacy: { value: boolean; evidence: StateEvidence } | undefined;
@@ -1401,25 +1420,46 @@ export class EufyMega extends EventEmitter {
       }
     }
     for (const [sn, rows] of viewModeRows) {
-      const target = this.findViewModeTarget(sn);
+      const target = this.findViewModeTarget(sn, true);
       if (target?.key !== rows.key) continue;
-      const sample = rows.samples.reduce((newest, candidate) =>
-        (candidate.producerTimeMs ?? 0) > (newest.producerTimeMs ?? 0) ? candidate : newest,
-      );
+      const sample = newestViewModeSample(rows.samples);
       const consistent = rows.samples.every((row) => row.raw === sample.raw);
+      const unambiguousTime = rows.samples.every(
+        (row) => row.producerTimeMs !== sample.producerTimeMs || row.raw === sample.raw,
+      );
       const station = {
         stationSn,
         receivedAtMonotonicMs,
         readIssuedAtMonotonicMs: identity?.readGeneration === undefined ? undefined : identity.readIssuedAtMonotonicMs,
       };
+      let observation: ViewModeObservationRow | undefined;
+      for (const row of rows.samples) {
+        const source = row.producerTimeMs !== undefined
+          ? "timed_station_row"
+          : frame.commandId === 1103 && frame.channel === 255 && identity?.readGeneration === undefined
+            ? "periodic_1103"
+            : "station_information";
+        const recorded = this.viewModeObservations.record(
+          target.key,
+          row,
+          source,
+          receivedAtMs ?? observedAtMs,
+          station,
+          row === sample && unambiguousTime && (identity?.readGeneration === undefined || consistent),
+        );
+        if (row === sample) observation = recorded;
+      }
       if (identity?.readGeneration !== undefined) {
         let reads = this.viewModeReads.get(frame);
         if (!reads) this.viewModeReads.set(frame, (reads = new Map()));
-        reads.set(target.key, consistent ? { sample, station } : "inconsistent");
+        reads.set(target.key, consistent ? { sample, station, observation } : "inconsistent");
         if (!consistent) continue;
       }
-      if (rows.samples.every((row) => row.producerTimeMs !== sample.producerTimeMs || row.raw === sample.raw))
-        this.acceptViewMode(target, sample, station, receivedAtMs ?? observedAtMs);
+      if (rows.selectSamples.length) {
+        const select = newestViewModeSample(rows.selectSamples);
+        if (rows.selectSamples.every((row) => row.producerTimeMs !== select.producerTimeMs || row.raw === select.raw))
+          this.acceptViewMode(target, select, station, receivedAtMs ?? observedAtMs);
+      }
     }
     const inspected = inspectRtcPushSignal(stationSn, frame, this.registry);
     const signal = inspected.signal;
@@ -1885,18 +1925,29 @@ export class EufyMega extends EventEmitter {
   }
 
   private readonly viewModes = new Map<string, ViewModeState>();
+  private readonly viewModeObservations = new ViewModeObservations();
+  private readonly viewModeObservationReads = new Set<string>();
   private viewModeReads = new WeakMap<
     PortalResponse,
-    Map<string, { sample: ViewModeSample; station: ViewModeStationReceipt } | "inconsistent">
+    Map<string, { sample: ViewModeSample; station: ViewModeStationReceipt; observation?: ViewModeObservationRow } | "inconsistent">
   >();
 
   /** Resolve the exact model pair and the channel's unique owner. */
-  private viewModeTarget(device: EufyDevice, roster: readonly EufyDevice[], conflicts: ReadonlySet<string>) {
+  private viewModeTarget(
+    device: EufyDevice,
+    roster: readonly EufyDevice[],
+    conflicts: ReadonlySet<string>,
+    observe = false,
+  ) {
     const parent = stationOf(device);
     if (device.deviceClass !== "camera" || parent === device.sn) return;
     const station = roster.find((entry) => entry.sn === parent);
-    if (!station || !isT8425OnT9000(device.model, station.model) || conflicts.has(parent) || conflicts.has(device.sn))
-      return;
+    if (!station || conflicts.has(parent) || conflicts.has(device.sn)) return;
+    const select = isT8425OnT9000(device.model, station.model);
+    if (
+      !select &&
+      !(observe && (isT8416OnT9000(device.model, station.model) || isT8214OnT9000(device.model, station.model)))
+    ) return;
     const channel = (device.raw as { device_channel?: number } | undefined)?.device_channel;
     if (
       channel === undefined ||
@@ -1906,13 +1957,63 @@ export class EufyMega extends EventEmitter {
       this.registry.serialForFrame(parent, channel) !== device.sn
     )
       return;
-    return { device, station, channel, key: JSON.stringify([device.sn, parent, channel, device.model, station.model]) };
+    return { device, station, channel, select, key: JSON.stringify([device.sn, parent, channel, device.model, station.model]) };
   }
 
-  private findViewModeTarget(sn: string) {
+  private findViewModeTarget(sn: string, observe = false) {
     const roster = this.registry.list();
     const device = roster.find((entry) => entry.sn === sn);
-    return device && this.viewModeTarget(device, roster, new Set(this.registry.conflicts()));
+    return device && this.viewModeTarget(device, roster, new Set(this.registry.conflicts()), observe);
+  }
+
+  private requireViewModeObservationTarget(sn: string) {
+    const roster = this.registry.list();
+    const conflicts = new Set(this.registry.conflicts());
+    const device = roster.find((entry) => entry.sn === sn);
+    if (!device && !conflicts.has(sn)) throw new ViewModeObservationError("unknown_camera");
+    const target = device && this.viewModeTarget(device, roster, conflicts, true);
+    if (!target) throw new ViewModeObservationError("unsupported_target");
+    return target;
+  }
+
+  /** Raw in-memory samples for the experimental read-only route. */
+  getViewModeObservation(sn: string): ViewModeObservation {
+    return this.viewModeObservations.snapshot(this.requireViewModeObservationTarget(sn).key);
+  }
+
+  /** Send a station information request and return only the selected camera's consistent raw sample. */
+  async readViewModeObservation(sn: string): Promise<{
+    readBack: ViewModeObservationRow | null;
+    notificationCorrelation: "temporal-only";
+  }> {
+    const target = this.requireViewModeObservationTarget(sn);
+    const station = target.station.sn;
+    if (this.viewModeObservationReads.has(station)) throw new ViewModeObservationError("station_busy");
+    const epoch = this.realtimeEpoch;
+    const account = this.mega.auth?.userId;
+    const abort = new AbortController();
+    this.observationReads.add(abort);
+    this.viewModeObservationReads.add(station);
+    try {
+      const result = await this.rtc.refreshInformation(station, { source: "explicit", signal: abort.signal });
+      if (
+        epoch !== this.realtimeEpoch ||
+        account !== this.mega.auth?.userId ||
+        target.key !== this.findViewModeTarget(sn, true)?.key ||
+        !this.rtc.informationResultCurrent(station, result)
+      ) {
+        throw new Error("View Mode station read was interrupted");
+      }
+      const report = this.viewModeReads.get(result.frame)?.get(target.key);
+      const row = report && report !== "inconsistent" ? report.observation : undefined;
+      return {
+        readBack: row ? this.viewModeObservations.markRead(target.key, row) : null,
+        notificationCorrelation: result.notificationCorrelation,
+      };
+    } finally {
+      this.observationReads.delete(abort);
+      this.viewModeObservationReads.delete(station);
+    }
   }
 
   /** Lift the ordered raw value into the model's independent View Mode projection. */
@@ -1937,6 +2038,7 @@ export class EufyMega extends EventEmitter {
     for (const [sn, state] of this.viewModes) {
       if (state.stationSn === stationSn && state.timed) this.viewModes.set(sn, { ...state, timed: undefined });
     }
+    this.viewModeObservations.resetWatermarks(stationSn);
   }
 
   private clearViewMode(sn: string): void {
@@ -5473,6 +5575,7 @@ export class EufyMega extends EventEmitter {
     this.commandIntents.close();
     this.realtimeEpoch++;
     for (const sn of this.viewModes.keys()) this.clearViewMode(sn);
+    this.viewModeObservations.retain(new Set());
     this.viewModeReads = new WeakMap();
     this.evidenceOwner();
     for (const writes of this.parameterWrites.values()) writes.reset();

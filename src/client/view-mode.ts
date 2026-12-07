@@ -36,6 +36,12 @@ export function viewModeSample(raw: string, producerSeconds: unknown): ViewModeS
   };
 }
 
+export function newestViewModeSample(samples: readonly ViewModeSample[]): ViewModeSample {
+  return samples.reduce((newest, candidate) =>
+    (candidate.producerTimeMs ?? 0) > (newest.producerTimeMs ?? 0) ? candidate : newest,
+  );
+}
+
 /** The timed watermark survives an authoritative untimed read-back. */
 export interface ViewModeState {
   readonly key: string;
@@ -80,4 +86,90 @@ export function nextViewMode(
         ? { producerTimeMs: time, receivedAtMonotonicMs: station.receivedAtMonotonicMs }
         : timed,
   };
+}
+
+type ViewModeSource = "cloud_param" | "periodic_1103" | "station_information" | "timed_station_row" | "station_read";
+
+export interface ViewModeObservationRow {
+  readonly value: number;
+  readonly source: ViewModeSource;
+  readonly receivedAtMs: number;
+  readonly producerTimeMs: number | null;
+}
+
+export interface ViewModeObservation {
+  current: ViewModeObservationRow | null;
+  recent: readonly ViewModeObservationRow[];
+}
+
+export class ViewModeObservationError extends Error {
+  override readonly name = "ViewModeObservationError";
+
+  constructor(readonly reason: "unknown_camera" | "unsupported_target" | "station_busy") {
+    super("View Mode observation unavailable");
+  }
+}
+
+interface ViewModeHistory {
+  current: ViewModeObservationRow | null;
+  recent: ViewModeObservationRow[];
+  state?: ViewModeState;
+}
+
+export class ViewModeObservations {
+  private readonly cameras = new Map<string, ViewModeHistory>();
+
+  record(
+    key: string,
+    sample: ViewModeSample,
+    source: ViewModeSource,
+    receivedAtMs: number,
+    station?: ViewModeStationReceipt,
+    currentCandidate = true,
+  ): ViewModeObservationRow | undefined {
+    if (!/^-?\d+$/.test(sample.raw)) return;
+    const value = Number(sample.raw);
+    if (!Number.isSafeInteger(value)) return;
+    const row = Object.freeze({ value, source, receivedAtMs, producerTimeMs: sample.producerTimeMs ?? null });
+
+    let history = this.cameras.get(key);
+    if (!history) this.cameras.set(key, (history = { current: null, recent: [] }));
+    history.recent.unshift(row);
+    history.recent.length = Math.min(history.recent.length, 8);
+    if (currentCandidate) {
+      const next = nextViewMode(key, history.state, sample, station);
+      if (next && next !== history.state) {
+        history.state = next;
+        history.current = row;
+      }
+    }
+    return row;
+  }
+
+  markRead(key: string, row: ViewModeObservationRow): ViewModeObservationRow {
+    const read = Object.freeze({ ...row, source: "station_read" as const });
+    const history = this.cameras.get(key);
+    if (history) {
+      const index = history.recent.indexOf(row);
+      if (index >= 0) history.recent[index] = read;
+      if (history.current === row) history.current = read;
+    }
+    return read;
+  }
+
+  snapshot(key: string): ViewModeObservation {
+    const history = this.cameras.get(key);
+    return { current: history?.current ?? null, recent: history?.recent.slice() ?? [] };
+  }
+
+  resetWatermarks(stationSn: string): void {
+    for (const history of this.cameras.values()) {
+      if (history.state?.stationSn === stationSn && history.state.timed)
+        history.state = { ...history.state, timed: undefined };
+    }
+  }
+
+  retain(keys: ReadonlySet<string>): void {
+    for (const key of this.cameras.keys()) if (!keys.has(key)) this.cameras.delete(key);
+  }
 }

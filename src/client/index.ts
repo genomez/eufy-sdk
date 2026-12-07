@@ -2,7 +2,8 @@
 // freshestLanIp helper. The class + its declaration-merged event interface
 // live together in eufy-mega.ts (declaration merging requires one module).
 export * from "./eufy-mega.js";
-export { ViewModeError } from "./view-mode.js";
+export { ViewModeError, ViewModeObservationError } from "./view-mode.js";
+export type { ViewModeObservation, ViewModeObservationRow } from "./view-mode.js";
 export type {
   RecordingPolicy,
   RecordingReadScope,
