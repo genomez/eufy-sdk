@@ -65,11 +65,11 @@
     },
     "README.md": {
       "bytes": 24348,
-      "sha256": "9a4cc782baf77eb7ca5e7fb41e5e7383ec46a95c13253751641029f1cc537583"
+      "sha256": "709cb547ff42a881432bcfc1abe2ae8bd0cc453dbefb08a7393684d88a3228ea"
     },
     "RELEASE_NOTES.md": {
-      "bytes": 2477,
-      "sha256": "bf24d397bef5589b2ff3059f4b8c3e71f10fe07073791352a7f038deaa48ee12"
+      "bytes": 2822,
+      "sha256": "2279b6b5e873fcdd7e91079bb2c9d652c92caf5884d9d73bdd40b2d6c6dcbd16"
     },
     "docs/T9000_RTC_SETTINGS.md": {
       "bytes": 20032,
