@@ -1,3 +1,37 @@
+# S1 experimental.19 modifications
+
+Modified by genomez on 2026-12-08. Adds confirmed View Mode and observation for three camera models paired with a T9000.
+
+Changed paths since experimental.18
+
+- `BUILD_PROVENANCE.json`
+- `MODIFICATIONS.md`
+- `PUBLICATION.json`
+- `README.md`
+- `RELEASE_NOTES.md`
+- `SOURCE_MANIFEST.json`
+- `package-lock.json`
+- `package.json`
+- `src/client/__tests__/view-mode.spec.ts`
+- `src/client/device-registry.ts`
+- `src/client/eufy-mega.ts`
+- `src/client/index.ts`
+- `src/client/rtc-state.ts`
+- `src/client/view-mode.ts`
+- `src/model/__tests__/cached-evidence.spec.ts`
+- `src/model/capabilities/__tests__/camera.spec.ts`
+- `src/model/capabilities/__tests__/property-id-integrity.spec.ts`
+- `src/model/capabilities/camera.ts`
+- `src/model/capabilities/rtsp.ts`
+- `src/model/device-family.ts`
+- `src/model/device.ts`
+- `src/transport/rtc/__tests__/command-router.spec.ts`
+- `src/transport/rtc/command-router.ts`
+- `src/transport/rtc/control-command.ts`
+- `src/transport/rtc/view-mode-command.ts`
+
+## Earlier modifications
+
 # S1 experimental.18 modifications
 
 Modified by genomez on 2026-12-04. Adds T8426 presets and publishes the SDK paired with experimental.18.
