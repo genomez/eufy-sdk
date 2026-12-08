@@ -894,16 +894,21 @@ export class EufyMega extends EventEmitter {
         const target = this.findViewModeTarget(sn);
         if (!target) return;
         let projectedRaw = params[VIEW_MODE_PARAM];
+        let newestNumeric: ViewModeSample | undefined;
         const floodlight = isT8425OnT9000(target.device.model, target.station.model);
         for (const row of rawParams ?? []) {
           if (row?.param_type !== VIEW_MODE_PARAM) continue;
           const value = row.param_value;
           const raw = typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
           const sample = viewModeSample(raw, row.update_time);
-          this.viewModeObservations.record(target.key, sample, "cloud_param", receivedAtMs);
-          if (!floodlight && value != null) projectedRaw = raw;
+          const observation = this.viewModeObservations.record(target.key, sample, "cloud_param", receivedAtMs);
+          if (floodlight) continue;
+          if (value != null) projectedRaw = raw;
+          if (observation && (!newestNumeric || (sample.producerTimeMs ?? 0) >= (newestNumeric.producerTimeMs ?? 0)))
+            newestNumeric = sample;
         }
-        if (projectedRaw !== undefined)
+        if (newestNumeric) this.acceptViewMode(target, newestNumeric);
+        else if (projectedRaw !== undefined)
           this.acceptViewMode(target, viewModeSample(projectedRaw, reportedTimes[VIEW_MODE_PARAM]));
       },
       onCloudParams: (sn, params) => this.cameraHealthIngress?.params(sn, params, "cloud_params"),

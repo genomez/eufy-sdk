@@ -11,6 +11,7 @@ import type { RtcCommandRouter, RtcCommandRouterDeps } from "../../transport/rtc
 import type { DeviceRegistry, DeviceRegistryDeps } from "../device-registry.js";
 import { EufyMega } from "../eufy-mega.js";
 import type { RtcReportIdentity } from "../rtc-late-contrary.js";
+import type { ViewModeSample } from "../view-mode.js";
 
 const camera = "fixture-camera";
 const sibling = "fixture-sibling";
@@ -38,6 +39,7 @@ function fixture(model = "T8425", parent = "T9000") {
     registry: DeviceRegistry;
     rtc: RtcCommandRouter;
     onRtcFrame: (station: string, frame: PortalResponse, identity: RtcReportIdentity) => void;
+    acceptViewMode: (target: unknown, sample: ViewModeSample) => boolean;
   };
   const devices = [
     { sn: hub, model: parent, params: {}, raw: { device_type: 27 } },
@@ -197,7 +199,53 @@ it("retains individual cloud rows and does not treat a coerced array as a number
     recent: [{ value: 3, producerTimeMs: null }, { value: 2, producerTimeMs: seconds * 1000 }],
     nonNumericCount: 1,
   });
-  expect(device.getPropertyValue("viewMode")).toBeUndefined();
+  expect(device.getPropertyValue("viewMode")).toBe(2);
+});
+
+it.each([
+  { model: "T8416", newest: 12, older: 0 },
+  { model: "T8214", newest: 5, older: 3 },
+])("projects the newest numeric cloud row with its own timestamp for $model", async ({ model, newest, older }) => {
+  const { client, inner } = fixture(model);
+  const accept = vi.spyOn(inner, "acceptViewMode");
+  vi.mocked(client.api.getDeviceParamList).mockResolvedValue({
+    params: [
+      { param_type: param, param_value: newest, update_time: seconds },
+      { param_type: param, param_value: older, update_time: seconds - 1 },
+      { param_type: param, param_value: "unknown", update_time: seconds + 1 },
+    ],
+  });
+
+  const device = await client.getDevice(camera);
+  expect(device.getPropertyValue("viewMode")).toBe(newest);
+  expect(accept).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+    raw: String(newest),
+    producerTimeMs: seconds * 1000,
+  });
+});
+
+it("keeps an untimed numeric cloud row untimed", async () => {
+  const { client, inner } = fixture("T8214");
+  const accept = vi.spyOn(inner, "acceptViewMode");
+  vi.mocked(client.api.getDeviceParamList).mockResolvedValue({
+    params: [
+      { param_type: param, param_value: 4 },
+      { param_type: param, param_value: [5], update_time: seconds },
+    ],
+  });
+
+  const device = await client.getDevice(camera);
+  expect(device.getPropertyValue("viewMode")).toBe(4);
+  expect(accept).toHaveBeenCalledExactlyOnceWith(expect.anything(), { raw: "4", producerTimeMs: undefined });
+});
+
+it("preserves the unknown projection when no numeric cloud row exists", async () => {
+  const { client } = fixture("T8214");
+  vi.mocked(client.api.getDeviceParamList).mockResolvedValue({
+    params: [{ param_type: param, param_value: [4], update_time: seconds }],
+  });
+
+  expect((await client.getDevice(camera)).getPropertyValue("viewMode")).toBeUndefined();
 });
 
 it("records a flat scalar row without changing the T8425 select input", async () => {

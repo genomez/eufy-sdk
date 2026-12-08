@@ -100,6 +100,7 @@ export interface ViewModeObservationRow {
 export interface ViewModeObservation {
   current: ViewModeObservationRow | null;
   recent: readonly ViewModeObservationRow[];
+  /** Count of non-numeric delivery events, including repeated deliveries of the same row. */
   nonNumericCount: number;
 }
 
