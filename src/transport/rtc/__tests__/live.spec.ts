@@ -45,13 +45,13 @@ const vps = Buffer.concat([START, Buffer.from([0x40, 0x01, 0x0c])]);
 const idr = Buffer.concat([START, Buffer.from([0x26, 0x01, 0xaf, 0x00])]);
 const pslice = Buffer.concat([START, Buffer.from([0x02, 0x01, 0xd0, 0x11])]);
 /** A synthetic 1300 media packet with an exactly bounded portal video body. */
-const media = (channel: number, annexB: Buffer, key: boolean) => {
+const media = (channel: number, annexB: Buffer, key: boolean, width = 1920, height = 1080) => {
   const prefix = Buffer.alloc(22);
   prefix.writeUInt32LE(annexB.length, 0);
   prefix[4] = key ? 1 : 0;
   prefix[5] = 1;
-  prefix.writeUInt16LE(1920, 10);
-  prefix.writeUInt16LE(1080, 12);
+  prefix.writeUInt16LE(width, 10);
+  prefix.writeUInt16LE(height, 12);
   const body = Buffer.concat([prefix, annexB]);
   return Buffer.concat([buildPortalHeader(T9000Live.MEDIA, body.length, channel, 0, 0), body]);
 };
@@ -690,6 +690,18 @@ describe("RtcLive", () => {
     c.detach();
     vi.advanceTimersByTime(5000);
     expect(s.raw).toHaveLength(2);
+  });
+
+  it("reports frame-size changes and return to the original size on one live consumer", () => {
+    const consumer = live.attach();
+    const sizes: Array<[number, number]> = [];
+    consumer.on("video", ({ width, height }: LiveVideoFrame) => sizes.push([width, height]));
+    const keyframe = Buffer.concat([vps, idr]);
+    s.emit("mediaData", media(101, keyframe, true), PortalLinkType.LIVE);
+    s.emit("mediaData", media(101, keyframe, true, 2560, 1440), PortalLinkType.LIVE);
+    s.emit("mediaData", media(101, keyframe, true), PortalLinkType.LIVE);
+    expect(sizes).toEqual([[1920, 1080], [2560, 1440], [1920, 1080]]);
+    expect(s.sent.map((packet) => inner(packet).json.cmd)).toEqual([1003]);
   });
 
   it.each(["on", "addListener", "once", "prependListener", "prependOnceListener", "onMedia"] as const)(

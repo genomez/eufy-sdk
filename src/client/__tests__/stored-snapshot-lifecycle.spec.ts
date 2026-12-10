@@ -1,10 +1,12 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-14. */
+import { createCipheriv } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PersistedSession, SessionStore } from "../../core/store.js";
 import type { EufyDevice } from "../../core/types.js";
 import { normalizePushEvent } from "../../transport/push/push-client.js";
 import type { PushEvent, ThumbnailCandidate } from "../../transport/push/types.js";
-import { LoginStatus, SessionExpiredError, type LoginResult } from "../../transport/http/mega-client.js";
+import { getImageKey, V1_PREFIX } from "../../transport/http/decodeImageV1.js";
+import { LoginStatus, MegaHttpClient, SessionExpiredError, type LoginResult } from "../../transport/http/mega-client.js";
 import { EufyMega } from "../eufy-mega.js";
 import { LiveSnapshotUnavailableError } from "../../core/contracts.js";
 
@@ -38,6 +40,19 @@ function sessionStore(userId = "synthetic-user"): SessionStore {
 
 function jpeg(body = "image"): Buffer {
   return Buffer.from([0xff, 0xd8, 0xff, ...Buffer.from(body), 0xff, 0xd9]);
+}
+
+function wrapV1Image(owner: string, stationKey: string, image: Buffer): Buffer {
+  const code = "AB12345678";
+  const key = Buffer.from(getImageKey(owner, stationKey, code)).subarray(0, 16);
+  const cipher = createCipheriv("aes-128-ecb", key, null);
+  cipher.setAutoPadding(false);
+  return Buffer.concat([
+    Buffer.from(`${V1_PREFIX}:${owner}:${code}:`, "latin1"),
+    cipher.update(image.subarray(0, 256)),
+    cipher.final(),
+    image.subarray(256),
+  ]);
 }
 
 /** A baseline JPEG whose SOF0 declares the geometry a reader has to answer with. */
@@ -232,6 +247,25 @@ describe("stored snapshot client lifecycle", () => {
 
     expect(client.download).toHaveBeenCalledWith(IMAGE_URL, "XXXXXXX-000001-XXXXX");
   });
+
+  it.each(["camera", "parent station"])("retains a v1 push image with the %s as key owner", async (owner) => {
+    const client = makeClient();
+    const stationSn = "fixture-station1";
+    const parent = cameraRecord(stationSn);
+    client.list.mockReturnValue([{ ...cameraRecord(), stationSn, p2pDid: undefined }, parent]);
+    const image = jpeg("fixture".repeat(40));
+    vi.spyOn(MegaHttpClient.prototype, "downloadMedia").mockResolvedValue(
+      wrapV1Image(owner === "camera" ? CAMERA_SN : stationSn, parent.p2pDid!, image),
+    );
+    const action = await storedSnapshotAction(client.eufy);
+
+    await client.internals.observeStoredImage(exactCandidate());
+
+    await vi.waitFor(() => expect(action()).resolves.toEqual({ jpeg: image }));
+  });
+
+  // The v1 decode path takes only the station key material and has no expected owner.
+  it.todo("rejects a v1 push-image header outside the notified camera and parent, including another known camera");
 
   it.each([
     ["ambiguous", { url: IMAGE_URL, attribution: { kind: "ambiguous" } }],

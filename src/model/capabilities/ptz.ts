@@ -491,15 +491,8 @@ export const PTZ: CapabilityModule = {
   },
   members: PTZ_MEMBERS,
   properties: propertiesOf(PTZ_MEMBERS),
-  // SoloCam proves PT via reported preset params (6090/6091/6092/6210) and a rotate command surface
-  // (1029); Indoor-PT (deviceType 31/35/111 + C220 range 10008-10011) reports NO PT param, so the
-  // vendor deviceType is the only honest signal; explicit PT/S340/S350 model names also prove it.
-  // OUTDOOR_PT_CAMERA (48, e.g. SoloCam S340 / T8170) is pan-tilt by definition but a live unit can
-  // report none of the preset params — trust the deviceType. The rotating SoloCam solar variant
-  // T8124R shares deviceType 62 with the FIXED T8124 base, so its model code is the only honest
-  // signal that separates the two. Match ONLY confirmed rotating model codes here — do NOT widen to
-  // a `T81\d\dR` wildcard: the "R = rotating" reading is unverified for other models, and an
-  // over-broad hint would false-positive a future non-PT model, the same class of bug as a mislabel.
+  // Preset and rotate parameters prove motion when reported. The device type covers models
+  // that omit these parameters, and known model codes cover records without a device type.
   detection: {
     evidenceParams: [1029, 6090, 6091, 6092, 6210],
     deviceTypes: [
@@ -520,8 +513,8 @@ export const PTZ: CapabilityModule = {
       // no PTZ capability without this, on a real owned unit.
       DeviceType.FLOODLIGHT_CAMERA_8425,
     ],
-    modelHints: [/pan.?tilt|\bpt\b|S3[45]0|indoor.?pt/i],
-    detect: (rec) => isLensZoomModel(rec.model),
+    // Some records carry the vendor model code (S340/S350) in place of the T-series code.
+    detect: (rec) => isLensZoomModel(rec.model) || /\bS3[45]0\b/i.test(rec.model ?? ""),
   },
   emits: ["ptzNotify", "lensZoomChanged"],
   /**

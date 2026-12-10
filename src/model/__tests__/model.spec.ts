@@ -143,9 +143,49 @@ describe("resolveDevice — 3-tier composition", () => {
     // and isn't a PT deviceType. An unfounded `\bT8124R\b` model hint used to grant it ptz anyway;
     // confirmed on a real owned unit that it does not pan/tilt, so the hint was removed.
     expect(resolveDevice({ model: "T8124R", deviceType: 62 }).capabilities).not.toContain("ptz");
-    // Genuine PT models still resolve via their real signals — a name hint (S340) and a PT deviceType.
+    // Genuine PT models still resolve via the vendor model code and the PT device type.
     expect(resolveDevice({ model: "SoloCam S340" }).capabilities).toContain("ptz");
     expect(resolveDevice({ deviceType: 48 }).capabilities).toContain("ptz"); // OUTDOOR_PT_CAMERA
+  });
+
+  it.each<{ model: string; ptz: boolean; type: number; params: Record<number, string> }>([
+    { model: "T8425", ptz: true, type: DeviceType.FLOODLIGHT_CAMERA_8425, params: { 1400: "0", 6204: "1" } },
+    { model: "T8426", ptz: true, type: DeviceType.FLOODLIGHT_CAMERA_8426, params: { 1400: "0", 6090: "0" } },
+    { model: "T8416", ptz: true, type: DeviceType.INDOOR_PT_CAMERA_S350, params: { 6243: "0" } },
+    { model: "T8170", ptz: true, type: DeviceType.OUTDOOR_PT_CAMERA, params: { 6091: "0", 6205: "1" } },
+    { model: "T8171", ptz: true, type: DeviceType.SOLO_CAMERA_E30, params: { 6092: "0" } },
+    { model: "T8134", ptz: false, type: DeviceType.CAMERA3, params: { 1198: "89" } },
+    { model: "T8214", ptz: false, type: DeviceType.BATTERY_DOORBELL_PLUS_E340, params: { 6243: "12" } },
+    { model: "T9000", ptz: false, type: DeviceType.STATION_9000, params: { 1224: "0" } },
+  ])("keeps the cold and populated capability/action manifests for $model independent of PTZ labels", ({
+    model, ptz, type, params,
+  }) => {
+    const parentSn = model === "T9000" ? undefined : "fixture-station";
+    const manifest = (facts: CloudRecord) => {
+      const dev = Device.fromRecord("fixture-device", { model, parentSn, ...facts });
+      dev.bindActions(
+        {
+          channel: 2,
+          codec: dev.codec,
+          model,
+          deviceType: facts.deviceType,
+          stationModel: parentSn ? "T9000" : undefined,
+          paramIds: new Set(Object.keys(facts.params ?? {}).map(Number)),
+        },
+        { dispatch: async () => {} },
+      );
+      const { capabilities, details } = dev.describe();
+      return { capabilities, details };
+    };
+    for (const facts of [{ deviceType: type }, { deviceType: type, params }]) {
+      const unnamed = manifest({ ...facts, name: "" });
+      expect(unnamed.capabilities.includes("ptz")).toBe(ptz);
+      expect(manifest({ ...facts, name: "PT door S340" })).toEqual(unnamed);
+    }
+    // On records missing a device type, only the known zoom model codes retain this fallback.
+    const cold = manifest({ name: "" });
+    expect(manifest({ name: "PT door S340" })).toEqual(cold);
+    expect(cold.capabilities.includes("ptz")).toBe(["T8425", "T8416", "T8170"].includes(model));
   });
 
   it("guard-mode 'arming' on a camera is standalone-only — a HomeBase owns it, not an attached cam", () => {

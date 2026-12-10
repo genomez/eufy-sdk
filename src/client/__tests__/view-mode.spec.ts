@@ -239,6 +239,24 @@ it("keeps an untimed numeric cloud row untimed", async () => {
   expect(accept).toHaveBeenCalledExactlyOnceWith(expect.anything(), { raw: "4", producerTimeMs: undefined });
 });
 
+it("keeps the selected View Mode when station rows disagree at the same update time", async () => {
+  const { client, inner, deliver } = fixture("T8214");
+  const device = await client.getDevice(camera);
+  deliver({ cmd: 1103, db_bypass_str: [{ ...row(3), update_time: seconds - 1 }] }, 1351);
+  expect(device.getPropertyValue("viewMode")).toBe(3);
+  const accept = vi.spyOn(inner, "acceptViewMode");
+  deliver({
+    cmd: 1103,
+    db_bypass_str: [{ ...row(4), update_time: seconds }, { ...row(5), update_time: seconds }],
+  }, 1351);
+  expect(device.getPropertyValue("viewMode")).toBe(3);
+  expect(accept).not.toHaveBeenCalled();
+  expect(client.getViewModeObservation(camera)).toMatchObject({
+    current: { value: 3 },
+    recent: [{ value: 5 }, { value: 4 }, { value: 3 }],
+  });
+});
+
 it("preserves the unknown projection when no numeric cloud row exists", async () => {
   const { client } = fixture("T8214");
   vi.mocked(client.api.getDeviceParamList).mockResolvedValue({

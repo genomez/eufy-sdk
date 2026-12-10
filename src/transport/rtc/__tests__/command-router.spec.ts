@@ -126,8 +126,19 @@ const acknowledgedZoom = {
   requireAcknowledgement: true,
 } as const;
 
-it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)", async (code) => {
-  const { router, sessions } = makeRouter();
+it.each([
+  { level: 3, code: 0, echoChannel: 2 },
+  { level: 1, code: 0, echoChannel: 2 },
+  { level: 3, code: -17, echoChannel: 2 },
+  { level: 3, code: undefined, echoChannel: 2 },
+  { level: 3, code: undefined, echoChannel: 3 },
+])("requires a command result for zoom $level (code $code, echo channel $echoChannel)", async ({
+  level, code, echoChannel,
+}) => {
+  const sibling = { ...camera, sn: "fixture-sibling", raw: { device_channel: 3 } };
+  const { router, sessions } = makeRouter({
+    findDevice: (sn) => [station, camera, sibling].find((device) => device.sn === sn),
+  });
   try {
     // Explicitly establish the command session before installing the synthetic reply behaviour.
     await router.dispatchCommand(SN, arming(2));
@@ -135,7 +146,7 @@ it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)"
     session.sent.length = 0;
     const send = session.sendCommand.bind(session);
     session.behaviour = "silent";
-    const { payload } = acknowledgedZoom;
+    const payload = { ...acknowledgedZoom.payload, dstZoom: level };
     vi.spyOn(session, "sendCommand").mockImplementation((packet) => {
       const { segment, channel } = parsePortalHeader(packet)!;
       const accepted = send(packet);
@@ -143,7 +154,7 @@ it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)"
       queueMicrotask(() => {
         session.emit(
           "commandData",
-          Buffer.concat([buildPortalHeader(1351, notify.length, channel, segment), notify]),
+          Buffer.concat([buildPortalHeader(1351, notify.length, echoChannel, segment), notify]),
           PortalLinkType.NOTIFY,
         );
         if (code === undefined) return;
@@ -157,7 +168,7 @@ it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)"
       });
       return accepted;
     });
-    const outcome = router.dispatchCommand(CAMERA, acknowledgedZoom);
+    const outcome = router.dispatchCommand(CAMERA, { ...acknowledgedZoom, payload });
     if (code === 0) await expect(outcome).resolves.toBeUndefined();
     else await expect(outcome).rejects.toThrow(code === undefined ? /ACK timed out/ : /rejected cmd 6203/);
     expect(session.sent.map(sent)).toEqual([

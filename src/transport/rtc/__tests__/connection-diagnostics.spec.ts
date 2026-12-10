@@ -1163,6 +1163,11 @@ describe("passive RTC connection evidence", () => {
       expect(onError).toHaveBeenCalledExactlyOnceWith(error);
       expect(sends[0]).not.toHaveBeenCalled();
       expect(f.router.getCommandDiagnostics().recent[0]!.sendAttemptedAtMs).toBeNull();
+      expect(f.router.getConnectionDiagnostics()).toMatchObject({
+        active: [],
+        terminal: [{ outcome: "closed_before_open", stages: { lastFailure: { stage: "peer_init" } } }],
+      });
+      expect(f.sessions[0]!.peer.close).toHaveBeenCalledOnce();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       f.router.close();
@@ -1531,7 +1536,8 @@ describe("passive RTC connection evidence", () => {
       { sessionRefreshMs: 30_000 },
     );
     try {
-      (await router.sessionFor(SN)).release();
+      const owner = await router.sessionFor(SN);
+      owner.release();
       await vi.advanceTimersByTimeAsync(30_010);
       const renewal = router.getSessionRefreshDiagnostics();
       expect(renewal.lastFailure).toMatchObject({
@@ -1542,6 +1548,9 @@ describe("passive RTC connection evidence", () => {
       });
       expect(renewal.failureRetention!.recentFailures[0]).toMatchObject({ connectLastStage: stage });
       expect(router.getConnectionDiagnostics().terminal[0]).toMatchObject({ connectLastStage: stage });
+      const current = await router.sessionFor(SN);
+      expect(current.session).toBe(owner.session);
+      current.release();
     } finally {
       router.close();
       expect(vi.getTimerCount()).toBe(0);

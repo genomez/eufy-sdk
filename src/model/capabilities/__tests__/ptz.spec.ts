@@ -83,15 +83,11 @@ describe("ptz capability module", () => {
       expect(PTZ.detection?.evidenceParams).toEqual(expect.arrayContaining([6090, 6091, 6092, 6210]));
       expect(PTZ.detection?.deviceTypes).toEqual(expect.arrayContaining([31, 35, 111]));
     });
-    it("model-name regex matches PT families but not a fixed cam", () => {
-      const re = PTZ.detection!.modelHints![0];
-      expect(re.test("pantilt")).toBe(true);
-      expect(re.test("Indoor PT")).toBe(true);
-      expect(re.test("S350")).toBe(true);
-      expect(re.test("Wired Doorbell")).toBe(false);
-      // Known gap: "Pan & Tilt" (3 chars between words) does NOT match the tight regex — Indoor-PT
-      // is covered by detection.deviceTypes instead, so this is a bonus hint, not the primary signal.
-      expect(re.test("Indoor Cam Pan & Tilt")).toBe(false);
+    it("accepts vendor model codes and ignores free-text labels", () => {
+      const detect = PTZ.detection!.detect!;
+      expect(detect({ model: "SoloCam S340" }, "camera")).toBe(true);
+      expect(detect({ model: "Indoor Cam S350" }, "camera")).toBe(true);
+      expect(detect({ model: "T8214", name: "PT door S340", category: "pan-tilt" }, "camera")).toBe(false);
     });
   });
 

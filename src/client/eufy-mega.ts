@@ -243,7 +243,7 @@ const RTC_REFUSED_COMMAND_KINDS: ReadonlySet<Command["kind"]> = new Set(
 );
 
 const PRIVACY_CONFIRMATION_MS = 5_000;
-// The 30 s lag allowance complements the 30 s future-time guard in state-evidence.ts.
+// Allow the producer clock to lag by 30 s. The +30 s guard in state-evidence.ts rejects future timestamps.
 const PRIVACY_PRODUCER_CLOCK_LAG_MS = 30_000;
 
 /** Private read-binding topology retained without changing the shared command contract. */
