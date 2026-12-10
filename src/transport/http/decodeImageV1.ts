@@ -3,13 +3,22 @@
  *
  * Wire format: `eufysecurity:<SERIAL(16)>:<CODE(10)>:<DATA>`. V1 encrypts the first 256 bytes of
  * `DATA` with AES-128-ECB and leaves the remaining JPEG bytes in plaintext. The key is derived from
- * the camera serial, station `p2p_did`, and per-image code. This decoder is verified against a V6
+ * the header owner's serial, station `p2p_did`, and per-image code. This decoder is verified against a V6
  * production push thumbnail: the decrypted result is a structurally valid, viewable JPEG.
  */
 import { createDecipheriv, createHash } from "node:crypto";
 import { decodeImageV2, isV2Image } from "./decodeImageV2.js";
 
 export const V1_PREFIX = "eufysecurity";
+
+export type V1ImageOwnerOutcome = "camera" | "parent" | "mismatch";
+
+/** Allowed v1 header owners from the roster and an optional observer of the sanitized result. */
+export interface V1ImageAttribution {
+  readonly camera: string;
+  readonly parent?: string;
+  readonly onOwner?: (outcome: V1ImageOwnerOutcome) => void;
+}
 
 const md5 = (s: string) => createHash("md5").update(s, "utf-8").digest("hex");
 const sha256 = (s: string) => createHash("sha256").update(s, "utf-8").digest("hex");
@@ -79,13 +88,21 @@ export function isV1Image(data: Buffer): boolean {
 
 /**
  * Decode a v1 `eufysecurity:` blob to a plain JPEG buffer using the station's
- * `p2p_did`. Returns null if the blob isn't v1. Mirrors the legacy decode: parse
+ * `p2p_did`. Returns null if the blob isn't v1 or the station key is unavailable.
+ * Attributed v1 headers must match an allowed owner before key derivation. Parse
  * SERIAL + CODE, derive the key, AES-128-ECB-decrypt the first 256 bytes, splice
  * the decrypted head back in front of the plaintext tail.
  */
-export function decodeImageV1(data: Buffer, p2pDid: string): Buffer | null {
+export function decodeImageV1(data: Buffer, p2pDid?: string, attribution?: V1ImageAttribution): Buffer | null {
   if (!isV1Image(data)) return null;
   const serialNumber = data.subarray(13, 29).toString("latin1");
+  if (attribution) {
+    const owner =
+      serialNumber === attribution.camera ? "camera" : serialNumber === attribution.parent ? "parent" : "mismatch";
+    attribution.onOwner?.(owner);
+    if (owner === "mismatch") throw new Error("Push image v1 header owner mismatch");
+  }
+  if (!p2pDid) return null;
   const code = data.subarray(30, 40).toString("latin1");
   const otherData = Buffer.from(data.subarray(41));
   const encryptedData = otherData.subarray(0, 256);
@@ -97,9 +114,8 @@ export function decodeImageV1(data: Buffer, p2pDid: string): Buffer | null {
   return otherData;
 }
 
-/** Decode a recognized v1 (device-key) or v2 (keyless) wrapper; leave other media unchanged. */
-export function normalizePushImage(data: Buffer, p2pDid?: string): Buffer {
+/** Decode a v1 (device-key) or v2 (keyless) wrapper. Generic decoding without camera attribution omits the owner check. */
+export function normalizePushImage(data: Buffer, p2pDid?: string, attribution?: V1ImageAttribution): Buffer {
   if (isV2Image(data)) return decodeImageV2(data) ?? data;
-  if (!p2pDid || !isV1Image(data)) return data;
-  return decodeImageV1(data, p2pDid) ?? data;
+  return decodeImageV1(data, p2pDid, attribution) ?? data;
 }

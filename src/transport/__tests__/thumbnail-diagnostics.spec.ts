@@ -67,6 +67,15 @@ describe("thumbnail boundary diagnostics", () => {
     expect(Object.values(evidence.diagnostics()).every((value) => value === 0)).toBe(true);
   });
 
+  it("drops v1 owner outcomes from downloads started before the diagnostic reset", () => {
+    const evidence = new ThumbnailDiagnostics();
+    const observeOld = evidence.v1OwnerObserver();
+    evidence.clear();
+    observeOld("mismatch");
+    evidence.v1OwnerObserver()("camera");
+    expect(evidence.diagnostics()).toMatchObject({ v1_owner_camera: 1, v1_owner_parent: 0, v1_owner_mismatch: 0 });
+  });
+
   it("tracks delayed acquisition, duplicate and old candidates without relabeling the retained image", async () => {
     const evidence = new ThumbnailDiagnostics();
     let release!: (image: Buffer) => void;

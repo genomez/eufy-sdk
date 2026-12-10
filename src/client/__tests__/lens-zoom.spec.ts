@@ -1,13 +1,17 @@
+import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import { DeviceType } from "../../model/device-types.js";
 import {
   buildPortalHeader,
+  buildPortalPacket,
+  parsePortalHeader,
   parsePortalPacket,
   PortalLinkType,
   type PortalResponse,
 } from "../../transport/rtc/portal-packet.js";
 import type { P2PCommandRouter } from "../../transport/p2p/command-router.js";
-import type { RtcCommandRouter } from "../../transport/rtc/command-router.js";
+import type { RtcCommandRouter, RtcCommandRouterDeps } from "../../transport/rtc/command-router.js";
+import type { RtcSession } from "../../transport/rtc/session.js";
 import type { DeviceRegistry } from "../device-registry.js";
 import { EufyMega } from "../eufy-mega.js";
 
@@ -91,6 +95,62 @@ it("projects portal zoom notifications only to their resolved T8425 camera", () 
     ...[1, 2, 3, null, null, null].map((level) => ({ deviceSn: camera, level })),
     { deviceSn: sibling, level: 1 },
   ]);
+});
+
+it("keeps the target level and command pending when a sibling reports zoom", async () => {
+  const { client, inner, deliver } = fixture();
+  const packets: Buffer[] = [];
+  class Session extends EventEmitter {
+    isConnected = false;
+    async connect() {
+      this.isConnected = true;
+      this.emit("connected");
+    }
+    sendCommand(packet: Buffer) {
+      packets.push(packet);
+      return true;
+    }
+    close() {
+      this.isConnected = false;
+      this.emit("close");
+    }
+  }
+  const session = new Session();
+  const { deps } = inner.rtc as unknown as { deps: RtcCommandRouterDeps };
+  deps.identity = () => ({ authToken: "synthetic", userId: "fixture", accountUserId: "fixture", gtoken: "synthetic" });
+  deps.createSession = () => session as unknown as RtcSession;
+  const levels = new Map<string, number | null>();
+  client.on("lensZoomChanged", ({ deviceSn, level }) => levels.set(deviceSn, level));
+  const device = await client.getDevice(camera);
+  deliver(1);
+  const settled = vi.fn();
+  const outcome = device.ptz!()!.zoom!(3, undefined, { requireAcknowledgement: true }).then(settled, settled);
+  await vi.waitFor(() => expect(packets).toHaveLength(1));
+  const { segment, commandId, channel } = parsePortalHeader(packets[0]!)!;
+  expect({ commandId, channel }).toEqual({ commandId: 1350, channel: 2 });
+
+  session.emit(
+    "commandData",
+    buildPortalPacket({ commandId: 1351, channel: 3, segment, payload: { cmd: 6203, payload: { dstZoom: 3 } } }),
+    PortalLinkType.NOTIFY,
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(levels).toEqual(
+    new Map([
+      [camera, 1],
+      [sibling, 3],
+    ]),
+  );
+  expect(settled).not.toHaveBeenCalled();
+
+  session.emit(
+    "commandData",
+    Buffer.concat([buildPortalHeader(commandId, 4, channel, segment, 1), Buffer.alloc(4)]),
+    PortalLinkType.COMMAND,
+  );
+  await outcome;
+  expect(settled).toHaveBeenCalledExactlyOnceWith(undefined);
+  expect(packets).toHaveLength(1);
 });
 
 it("ignores ambiguous channel ownership and isolates exceptions in report listeners", () => {

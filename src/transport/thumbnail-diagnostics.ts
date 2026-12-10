@@ -1,3 +1,4 @@
+import type { V1ImageOwnerOutcome } from "./http/decodeImageV1.js";
 import { mediaFailureTag, type MediaFailureReason } from "./media-failure.js";
 import { thumbnailEventTime } from "./push/thumbnail-time.js";
 import type { PushEvent } from "./push/types.js";
@@ -30,6 +31,9 @@ const decisions = [
   "invalid_image",
   "lifecycle_error",
   "generation_discarded",
+  "v1_owner_camera",
+  "v1_owner_parent",
+  "v1_owner_mismatch",
 ] as const;
 const transfers = ["normalization", "retention"] as const;
 const outcomes = ["absent", "preserved", "lost", "changed", "gained"] as const;
@@ -89,6 +93,14 @@ export class ThumbnailDiagnostics {
       status: tag.cause === "http-status" ? (tag.status ?? null) : null,
     });
     if (this.recentFailures.length > 32) this.recentFailures.shift();
+  }
+
+  /** Bind v1 owner observations to the current diagnostic interval. */
+  v1OwnerObserver(): (outcome: V1ImageOwnerOutcome) => void {
+    const counts = this.counts;
+    return (outcome) => {
+      if (this.counts === counts) this.decision(`v1_owner_${outcome}`);
+    };
   }
 
   /** Detached bounded failure evidence; no exception text or candidate identity. */

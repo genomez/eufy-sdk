@@ -859,9 +859,12 @@ export class EufyMega extends EventEmitter {
         async (url, deviceKey) => {
           const devices = this.registry.list();
           const device = devices.find((entry) => entry.sn === deviceKey);
-          const stationKey = device?.stationSn || device?.sn;
-          const p2pDid = devices.find((entry) => entry.sn === stationKey)?.p2pDid;
-          return this.mega.downloadImage(url, p2pDid);
+          const station = devices.find((entry) => entry.sn === (device?.stationSn || device?.sn));
+          return this.mega.downloadImage(url, station?.p2pDid, {
+            camera: deviceKey,
+            parent: station?.sn === deviceKey ? undefined : station?.sn,
+            onOwner: this.thumbnailEvidence.v1OwnerObserver(),
+          });
         },
         opts.logger ?? noopLogger,
         Date.now,

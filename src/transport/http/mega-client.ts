@@ -31,7 +31,7 @@ import { withoutTokenEcho } from "../token-echo.js";
 import type { SecureMqttCredentials } from "../mqtt/secure-mqtt.js";
 import { downloadMediaResource, mediaFailureError, MediaDownloadAuthenticationError } from "./media-download.js";
 import { randomPhoneModel, randomUserAgent } from "./phone-model.js";
-import { normalizePushImage } from "./decodeImageV1.js";
+import { normalizePushImage, type V1ImageAttribution } from "./decodeImageV1.js";
 import { CloudHttpRecorder, type CloudHttpDiagnostics, type CloudHttpEvidence } from "./cloud-http-diagnostics.js";
 export type {
   CloudHttpDiagnostics,
@@ -986,15 +986,16 @@ export class MegaHttpClient {
 
   /**
    * Download push image bytes and decrypt a recognized v1 wrapper when its device key input is available.
+   * Generic downloads without camera attribution omit the v1 owner check.
    *
    * A decoder throw is tagged `decode-failed`: to anything downstream, the difference between "the
    * bytes never arrived" and "the bytes arrived and the wrapper would not decrypt" is the difference
    * between a network problem and a key problem, and one of them is this SDK's to fix.
    */
-  async downloadImage(url: string, p2pDid?: string): Promise<Buffer> {
+  async downloadImage(url: string, p2pDid?: string, attribution?: V1ImageAttribution): Promise<Buffer> {
     const data = await this.downloadMedia(url);
     try {
-      return normalizePushImage(data, p2pDid);
+      return normalizePushImage(data, p2pDid, attribution);
     } catch (error) {
       throw mediaFailureError("Push image could not be decoded", "decode-failed", error);
     }

@@ -6,13 +6,16 @@ import type { EufyDevice } from "../../core/types.js";
 import { normalizePushEvent } from "../../transport/push/push-client.js";
 import type { PushEvent, ThumbnailCandidate } from "../../transport/push/types.js";
 import { getImageKey, V1_PREFIX } from "../../transport/http/decodeImageV1.js";
-import { LoginStatus, MegaHttpClient, SessionExpiredError, type LoginResult } from "../../transport/http/mega-client.js";
+import { DeviceType } from "../../model/device-types.js";
+import { LoginStatus, MegaHttpClient, SessionExpiredError } from "../../transport/http/mega-client.js";
 import { EufyMega } from "../eufy-mega.js";
 import { LiveSnapshotUnavailableError } from "../../core/contracts.js";
 
 const CAMERA_SN = "T8000P0000000001";
 const UNKNOWN_SN = "T8000P0000000002";
 const NO_SNAPSHOT_SN = "T8000P0000000003";
+const PARENT = "fixture-station1";
+const SIBLING = "fixture-sibling1";
 const IMAGE_URL = "https://security-app.eufylife.com/media/thumbnail.jpg";
 
 function session(userId = "synthetic-user"): PersistedSession {
@@ -67,10 +70,10 @@ function jpegOf(width: number, height: number): Buffer {
   return Buffer.concat([Buffer.from([0xff, 0xd8]), sof0, Buffer.from([0xff, 0xd9])]);
 }
 
-function cameraRecord(sn = CAMERA_SN): EufyDevice {
+function cameraRecord(sn = CAMERA_SN, model = "T8170", deviceType = 30, stationSn = sn): EufyDevice {
   return {
     sn,
-    model: "T8170",
+    model,
     category: "eufy_security",
     realtime: "p2p",
     p2pDid: "XXXXXXX-000000-XXXXX",
@@ -78,19 +81,16 @@ function cameraRecord(sn = CAMERA_SN): EufyDevice {
     paramUpdatedAt: {},
     raw: {
       device_sn: sn,
-      device_model: "T8170",
-      device_type: 30,
-      station_sn: sn,
+      device_model: model,
+      device_type: deviceType,
+      station_sn: stationSn,
       p2p_did: "XXXXXXX-000000-XXXXX",
     },
   } as EufyDevice;
 }
 
 type ClientInternals = {
-  mega: {
-    downloadImage(url: string, p2pDid?: string): Promise<Buffer>;
-    login(): Promise<LoginResult>;
-  };
+  mega: Pick<MegaHttpClient, "downloadImage" | "login">;
   registry: {
     list(): EufyDevice[];
     record(sn: string): Promise<{
@@ -229,7 +229,11 @@ describe("stored snapshot client lifecycle", () => {
     await client.internals.observeStoredImage(exactCandidate());
 
     expect(client.download).toHaveBeenCalledOnce();
-    expect(client.download).toHaveBeenCalledWith(IMAGE_URL, "XXXXXXX-000000-XXXXX");
+    expect(client.download).toHaveBeenCalledWith(
+      IMAGE_URL,
+      cameraRecord().p2pDid,
+      expect.objectContaining({ camera: CAMERA_SN, parent: undefined }),
+    );
     await vi.waitFor(async () => expect(action()).resolves.toEqual({ jpeg: image }));
     await expect(action()).resolves.toEqual({ jpeg: image });
     expect(client.download).toHaveBeenCalledOnce();
@@ -245,27 +249,84 @@ describe("stored snapshot client lifecycle", () => {
 
     await client.internals.observeStoredImage(exactCandidate());
 
-    expect(client.download).toHaveBeenCalledWith(IMAGE_URL, "XXXXXXX-000001-XXXXX");
-  });
-
-  it.each(["camera", "parent station"])("retains a v1 push image with the %s as key owner", async (owner) => {
-    const client = makeClient();
-    const stationSn = "fixture-station1";
-    const parent = cameraRecord(stationSn);
-    client.list.mockReturnValue([{ ...cameraRecord(), stationSn, p2pDid: undefined }, parent]);
-    const image = jpeg("fixture".repeat(40));
-    vi.spyOn(MegaHttpClient.prototype, "downloadMedia").mockResolvedValue(
-      wrapV1Image(owner === "camera" ? CAMERA_SN : stationSn, parent.p2pDid!, image),
+    expect(client.download).toHaveBeenCalledWith(
+      IMAGE_URL,
+      station.p2pDid,
+      expect.objectContaining({ camera: CAMERA_SN, parent: stationSn }),
     );
-    const action = await storedSnapshotAction(client.eufy);
-
-    await client.internals.observeStoredImage(exactCandidate());
-
-    await vi.waitFor(() => expect(action()).resolves.toEqual({ jpeg: image }));
   });
 
-  // The v1 decode path takes only the station key material and has no expected owner.
-  it.todo("rejects a v1 push-image header outside the notified camera and parent, including another known camera");
+  describe.each([
+    ["T8425", DeviceType.FLOODLIGHT_CAMERA_8425],
+    ["T8416", DeviceType.INDOOR_PT_CAMERA_S350],
+    ["T8170", DeviceType.OUTDOOR_PT_CAMERA],
+    ["T8171", DeviceType.SOLO_CAMERA_E30],
+    ["T8134", DeviceType.CAMERA3],
+    ["T8214", DeviceType.BATTERY_DOORBELL_PLUS_E340],
+  ])("synthetic v1 images for %s on a parent station", (model, deviceType) => {
+    it.each(["camera", "parent"] as const)("retains the image with the %s as header owner", async (owner) => {
+      const client = makeClient();
+      const child = { ...cameraRecord(CAMERA_SN, model, deviceType, PARENT), stationSn: PARENT, p2pDid: undefined };
+      const parent = { ...cameraRecord(PARENT), model: "T9000" };
+      client.list.mockReturnValue([child, parent]);
+      const image = jpeg("fixture".repeat(40));
+      vi.spyOn(MegaHttpClient.prototype, "downloadMedia").mockResolvedValue(
+        wrapV1Image(owner === "camera" ? CAMERA_SN : PARENT, parent.p2pDid!, image),
+      );
+      const action = await storedSnapshotAction(client.eufy);
+
+      await client.internals.observeStoredImage(exactCandidate());
+
+      await vi.waitFor(() => expect(action()).resolves.toEqual({ jpeg: image }));
+      expect(client.eufy.getThumbnailDiagnostics().counters).toMatchObject({
+        v1_owner_camera: Number(owner === "camera"),
+        v1_owner_parent: Number(owner === "parent"),
+        v1_owner_mismatch: 0,
+      });
+    });
+  });
+
+  it("rejects a known sibling header owner, preserves the last good image, and does not retry", async () => {
+    const client = makeClient();
+    const parent = cameraRecord(PARENT);
+    client.list.mockReturnValue([
+      { ...cameraRecord(), stationSn: PARENT, p2pDid: undefined },
+      parent,
+      { ...cameraRecord(SIBLING), stationSn: PARENT, p2pDid: undefined },
+    ]);
+    const image = jpeg("retained");
+    const eventTime = 1790000000000;
+    const siblingImage = wrapV1Image(SIBLING, parent.p2pDid!, jpeg("sibling".repeat(40)));
+    const downloadMedia = vi
+      .spyOn(MegaHttpClient.prototype, "downloadMedia")
+      .mockResolvedValueOnce(image)
+      .mockResolvedValueOnce(siblingImage);
+    const action = await storedSnapshotAction(client.eufy);
+    await client.internals.observeStoredImage({ ...exactCandidate(), eventTime });
+    await vi.waitFor(() => expect(action()).resolves.toEqual({ jpeg: image, eventTime }));
+
+    vi.useFakeTimers();
+    try {
+      client.internals.onCloudPush(
+        normalizePushEvent({
+          payload: {
+            event_time: "1790000001",
+            payload: { device_sn: CAMERA_SN, station_sn: SIBLING, pic_url: `${IMAGE_URL}?sibling` },
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(7000);
+
+      await expect(action()).resolves.toEqual({ jpeg: image, eventTime });
+      expect(downloadMedia).toHaveBeenCalledTimes(2);
+      expect(client.eufy.getThumbnailDiagnostics()).toMatchObject({
+        counters: { v1_owner_camera: 0, v1_owner_parent: 0, v1_owner_mismatch: 1, download_failed: 1 },
+        downloadFailures: [{ cause: "decode-failed", status: null }],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each([
     ["ambiguous", { url: IMAGE_URL, attribution: { kind: "ambiguous" } }],

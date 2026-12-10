@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { decode as jpegDecode } from "jpeg-js";
+import { vi } from "vitest";
 import { decodeImageV2, isV2Image } from "../decodeImageV2.js";
 import { normalizePushImage } from "../decodeImageV1.js";
 
@@ -93,14 +94,18 @@ describe("decodeImageV2 (keyless v2_eufysecurity)", () => {
   });
 
   it("normalizePushImage routes a v2 blob through the decoder", () => {
-    const out = normalizePushImage(v2Blob);
+    const onOwner = vi.fn();
+    const out = normalizePushImage(v2Blob, undefined, { camera: "fixture-camera", onOwner });
     expect(out.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
     expect(jpegSize(out)).toEqual({ width: 176, height: 144 });
+    expect(onOwner).not.toHaveBeenCalled();
   });
 
   it("normalizePushImage leaves non-wrapped media unchanged", () => {
     const plain = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-    expect(normalizePushImage(plain)).toBe(plain);
+    const onOwner = vi.fn();
+    expect(normalizePushImage(plain, undefined, { camera: "fixture-camera", onOwner })).toBe(plain);
+    expect(onOwner).not.toHaveBeenCalled();
   });
 });
 

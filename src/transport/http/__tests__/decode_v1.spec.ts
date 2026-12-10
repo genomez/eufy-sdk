@@ -58,4 +58,14 @@ describe("decodeImageV1 (legacy eufysecurity)", () => {
   it("key derivation is deterministic for the same inputs", () => {
     expect(getImageKey(SERIAL, P2P_DID, CODE)).toBe(getImageKey(SERIAL, P2P_DID, CODE));
   });
+
+  it("rejects a mismatched owner before decrypting, including without a key", () => {
+    const malformedCiphertext = makeV1Blob(original).subarray(0, 42);
+    const attribution = { camera: "fixture-camera-1" };
+    for (const p2pDid of [P2P_DID, undefined]) {
+      expect(() => normalizePushImage(malformedCiphertext, p2pDid, attribution)).toThrow(
+        "Push image v1 header owner mismatch",
+      );
+    }
+  });
 });
