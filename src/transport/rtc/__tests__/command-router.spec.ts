@@ -117,6 +117,59 @@ const sent = (buf: Buffer) => ({
   body: JSON.parse(buf.subarray(PORTAL_HEADER_LENGTH).toString("utf8")) as Record<string, unknown>,
 });
 
+it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)", async (code) => {
+  const { router, sessions } = makeRouter();
+  try {
+    // Explicitly establish the command session before installing the synthetic reply behaviour.
+    await router.dispatchCommand(SN, arming(2));
+    const session = sessions[0];
+    session.sent.length = 0;
+    const send = session.sendCommand.bind(session);
+    session.behaviour = "silent";
+    const payload = { x: 0, y: 0, w: 0, h: 0, offset: false, orgZoom: 0, dstZoom: 3 };
+    vi.spyOn(session, "sendCommand").mockImplementation((packet) => {
+      const { segment, channel } = parsePortalHeader(packet)!;
+      const accepted = send(packet);
+      const notify = Buffer.from(JSON.stringify({ cmd: 6203, payload }));
+      queueMicrotask(() => {
+        session.emit(
+          "commandData",
+          Buffer.concat([buildPortalHeader(1351, notify.length, channel, segment), notify]),
+          PortalLinkType.NOTIFY,
+        );
+        if (code === undefined) return;
+        const result = Buffer.alloc(4);
+        result.writeInt32LE(code);
+        session.emit(
+          "commandData",
+          Buffer.concat([buildPortalHeader(1350, result.length, channel, segment, 1), result]),
+          PortalLinkType.COMMAND,
+        );
+      });
+      return accepted;
+    });
+    const outcome = router.dispatchCommand(CAMERA, {
+      kind: "set-payload",
+      cmd: 6203,
+      channel: 2,
+      mValue3: 0,
+      payload,
+      requireAcknowledgement: true,
+    });
+    if (code === 0) await expect(outcome).resolves.toBeUndefined();
+    else await expect(outcome).rejects.toThrow(code === undefined ? /ACK timed out/ : /rejected cmd 6203/);
+    expect(session.sent.map(sent)).toEqual([
+      expect.objectContaining({
+        commandId: 1350,
+        channel: 2,
+        body: expect.objectContaining({ cmd: 6203, mValue3: 0, payload }),
+      }),
+    ]);
+  } finally {
+    router.close();
+  }
+});
+
 const arming = (mode: number) => ({
   kind: "set-payload" as const,
   cmd: 1224,

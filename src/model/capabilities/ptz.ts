@@ -418,8 +418,11 @@ export const PTZ_MEMBERS = {
    */
   zoom: method(
     ({ ctx, sink }) =>
-      (dstZoom: number, region?: ZoomRegion): Promise<void> =>
-        sink.dispatch(zoomCommand(dstZoom, ctx, region)),
+      (dstZoom: number, region?: ZoomRegion, options?: { requireAcknowledgement?: boolean }): Promise<void> => {
+        const command = zoomCommand(dstZoom, ctx, region);
+        if (options?.requireAcknowledgement && command.kind === "set-payload") command.requireAcknowledgement = true;
+        return sink.dispatch(command);
+      },
     "Zoom the telephoto lens.",
     hasZoomEvidence,
   ),
@@ -514,8 +517,9 @@ export const PTZ: CapabilityModule = {
     ],
     modelHints: [/pan.?tilt|\bpt\b|S3[45]0|indoor.?pt/i],
   },
-  emits: ["ptzNotify"],
+  emits: ["ptzNotify", "lensZoomChanged"],
   /**
+   * A scoped 1351/6203 command report carries the camera's discrete zoom level.
    * Surface PTZ status the camera streams back while it moves. Two wire shapes (both prove pan-tilt):
    *  - SoloCam: `CMD_NOTIFY_PAYLOAD` (1351) JSON `{cmd, payload}` with cmd 6030 (rotate) / 6203 (zoom).
    *  - Indoor PT: `CMD_DOORBELL_SET_PAYLOAD` (1700) binary 24-byte records of float `(pan, tilt)`
@@ -523,7 +527,13 @@ export const PTZ: CapabilityModule = {
    * `stationSn` is added by the barrel, so it is NOT included in the returned payload.
    */
   decodeEvent(signal: InboundSignal): CapabilityEvent | null {
-    if (signal.source !== "p2p-frame") return null; // PTZ status is a live P2P frame only
+    if (signal.source === "command-report" && signal.commandId === PTZ_FRAME.NOTIFY_PAYLOAD) {
+      const envelope = signal.value as { cmd?: unknown; payload?: { dstZoom?: unknown } } | undefined;
+      if (envelope?.cmd !== PTZ_CMD.PTZ_ZOOM) return null;
+      const value = envelope.payload?.dstZoom;
+      return { event: "lensZoomChanged", payload: { level: value === 1 || value === 2 || value === 3 ? value : null } };
+    }
+    if (signal.source !== "p2p-frame") return null;
     const f = signal;
     // JSON notify (SoloCam): cmd 6030 rotate / 6203 zoom.
     if (

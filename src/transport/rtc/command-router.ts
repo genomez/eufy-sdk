@@ -1514,7 +1514,7 @@ export class RtcCommandRouter {
               observer?.response(receipt);
               options.onResponse?.(receipt);
             },
-            viewMode,
+            viewMode || (cmd.kind === "set-payload" && cmd.requireAcknowledgement === true),
           );
           if (!viewMode || !options.onInformation || current.informationTainted) return;
           // The paired information read stays in this station's write slot.

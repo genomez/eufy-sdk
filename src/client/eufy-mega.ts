@@ -92,7 +92,7 @@ export {
 } from "./command-health.js";
 export type { CameraHealth, CameraHealthEvent } from "./camera-health.js";
 export type { CommandHealthEvent } from "./command-health.js";
-import type { PortalResponse } from "../transport/rtc/portal-packet.js";
+import { PortalLinkType, type PortalResponse } from "../transport/rtc/portal-packet.js";
 import { stationOf } from "../transport/p2p/station-channels.js";
 import {
   rtcCommandConfirmed,
@@ -1308,6 +1308,33 @@ export class EufyMega extends EventEmitter {
     const shadow: (() => void)[] = [];
     this.handleRtcFrame(stationSn, frame, identity, shadow);
     this.finishShadow(shadow);
+    if (
+      frame.commandId === 1351 &&
+      frame.linkType === PortalLinkType.NOTIFY &&
+      frame.isResponse === 0 &&
+      frame.channel < 255
+    ) {
+      try {
+        this.emitRtcCommandReport(stationSn, frame);
+      } catch {
+        // A report listener must not interrupt the frame or its command exchange.
+      }
+    }
+  }
+
+  private emitRtcCommandReport(stationSn: string, frame: PortalResponse): void {
+    const deviceSn = this.registry.serialForFrame(stationSn, frame.channel);
+    if (!deviceSn || deviceSn === stationSn) return;
+    const roster = this.registry.list();
+    const device = roster.find((row) => row.sn === deviceSn);
+    const station = roster.find((row) => row.sn === stationSn);
+    if (device?.model?.toUpperCase() !== "T8425" || !station || !RtcCommandRouter.claimsDevice(station)) return;
+    const conflicts = this.registry.conflicts();
+    if (conflicts.includes(deviceSn) || conflicts.includes(stationSn)) return;
+    const capabilities = this.registry.capabilitiesForDevice(deviceSn);
+    if (!capabilities) return;
+    const report = { source: "command-report" as const, commandId: frame.commandId, value: frame.data, deviceSn };
+    for (const event of decodeCapabilityEvent(report, capabilities)) this.emitSemantic(event.event, event.payload);
   }
 
   private handleRtcFrame(
@@ -3174,6 +3201,8 @@ export class EufyMega extends EventEmitter {
         },
       };
     }
+    if (cmd.kind === "set-payload" && cmd.requireAcknowledgement)
+      throw new Error("An acknowledging command transport is unavailable");
     return {
       dispatch: () => {
         invocation?.preparation?.finish("transport_handoff");

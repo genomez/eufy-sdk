@@ -448,6 +448,8 @@ export type Command =
       channel: number;
       mValue3?: number;
       form?: ScalarForm;
+      /** Require an explicit command result from an acknowledging transport. */
+      requireAcknowledgement?: true;
     }
   /** SET_PAYLOAD with a channel repeated in its JSON envelope. */
   | { kind: "set-channel-payload"; cmd: number; payload: Record<string, unknown>; channel: number }

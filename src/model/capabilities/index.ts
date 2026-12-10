@@ -779,6 +779,8 @@ export interface DeviceEventMap {
     payload?: unknown;
     coords?: Array<[number, number]>;
   };
+  /** Discrete lens zoom reported by the camera on its own command channel. */
+  lensZoomChanged: { deviceSn: string; level: 1 | 2 | 3 | null };
   /**
    * A eufy_life smart light reported its state (secure-MQTT DP status report). Every field is
    * optional: a report carries only the fields the device sent, and an absent one is silence about

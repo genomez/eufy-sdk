@@ -243,6 +243,7 @@ describe("the announced event vocabulary", () => {
         "doorbellPress",
         "lockState",
         "motion",
+        "lensZoomChanged",
         "packageDelivered",
         "packageStranded",
         "packageTaken",
