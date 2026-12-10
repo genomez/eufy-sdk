@@ -22,7 +22,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function fixture(parentModel = "T9000", siblingChannel = 3) {
+function fixture(
+  parentModel = "T9000",
+  siblingChannel = 3,
+  model = "T8425",
+  deviceType: number | null = DeviceType.FLOODLIGHT_CAMERA_8425,
+) {
   const client = new EufyMega({
     email: "synthetic",
     password: "synthetic",
@@ -42,11 +47,11 @@ function fixture(parentModel = "T9000", siblingChannel = 3) {
       { sn: station, model: parentModel, params: {}, raw: {} },
       {
         sn: camera,
-        model: "T8425",
+        model,
         deviceClass: "camera",
         stationSn: station,
         params: {},
-        raw: { device_channel: 2, device_type: DeviceType.FLOODLIGHT_CAMERA_8425 },
+        raw: { device_channel: 2, device_type: deviceType ?? undefined },
       },
       {
         sn: sibling,
@@ -56,7 +61,7 @@ function fixture(parentModel = "T9000", siblingChannel = 3) {
         params: {},
         raw: { device_channel: siblingChannel, device_type: DeviceType.FLOODLIGHT_CAMERA_8425 },
       },
-      { sn: other, model: "T8416", stationSn: station, params: {}, raw: { device_channel: 4 } },
+      { sn: other, model: "T8426", stationSn: station, params: {}, raw: { device_channel: 4 } },
     ],
   });
   vi.spyOn(client.api, "getDeviceParamList").mockResolvedValue({ params: [] });
@@ -104,10 +109,17 @@ it("ignores ambiguous channel ownership and isolates exceptions in report listen
   expect(throwing).toHaveBeenCalledOnce();
 });
 
-it("dispatches acknowledged zoom through the normal PTZ path without a PPCS fallback", async () => {
-  const { client, inner } = fixture();
+it.each([
+  ["T8425", DeviceType.FLOODLIGHT_CAMERA_8425],
+  ["T8416", DeviceType.INDOOR_PT_CAMERA_S350],
+  ["T8416", null],
+  ["T8170", DeviceType.OUTDOOR_PT_CAMERA],
+] as const)("%s sends acknowledged zoom and emits its own channel's report (type %s)", async (model, type) => {
+  const { client, inner, deliver } = fixture("T9000", 3, model, type);
   const rtc = vi.spyOn(inner.rtc, "dispatchCommand").mockResolvedValue();
   const p2p = vi.spyOn(inner.p2p, "dispatchCommand").mockResolvedValue();
+  const report = vi.fn();
+  client.on("lensZoomChanged", report);
   const device = await client.getDevice(camera);
   await device.ptz!()!.zoom!(2, undefined, { requireAcknowledgement: true });
   expect(rtc.mock.calls.map(([id, command]) => [id, command])).toEqual([
@@ -125,7 +137,27 @@ it("dispatches acknowledged zoom through the normal PTZ path without a PPCS fall
     ],
   ]);
   expect(p2p).not.toHaveBeenCalled();
+  deliver(2);
+  expect(report).toHaveBeenCalledExactlyOnceWith({ deviceSn: camera, level: 2 });
+});
 
+it.each([
+  ["T8426", DeviceType.FLOODLIGHT_CAMERA_8426],
+  ["T8171", DeviceType.SOLO_CAMERA_E30],
+  ["T8134", null],
+  ["T8214", DeviceType.BATTERY_DOORBELL_PLUS_E340],
+] as const)("%s has no zoom action and emits no portal zoom report", async (model, type) => {
+  const { client, deliver } = fixture("T9000", 3, model, type);
+  const report = vi.fn();
+  client.on("lensZoomChanged", report);
+  const device = await client.getDevice(camera);
+  expect(device.ptz?.()?.zoom).toBeUndefined();
+  if (model === "T8214") expect(device.ptz?.()).toBeUndefined();
+  deliver(2);
+  expect(report).not.toHaveBeenCalled();
+});
+
+it("refuses acknowledged zoom on the PPCS route", async () => {
   const legacy = fixture("T8030");
   const fallback = vi.spyOn(legacy.inner.p2p, "dispatchCommand").mockResolvedValue();
   const legacyDevice = await legacy.client.getDevice(camera);

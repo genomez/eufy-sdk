@@ -117,6 +117,15 @@ const sent = (buf: Buffer) => ({
   body: JSON.parse(buf.subarray(PORTAL_HEADER_LENGTH).toString("utf8")) as Record<string, unknown>,
 });
 
+const acknowledgedZoom = {
+  kind: "set-payload",
+  cmd: 6203,
+  channel: 2,
+  mValue3: 0,
+  payload: { x: 0, y: 0, w: 0, h: 0, offset: false, orgZoom: 0, dstZoom: 3 },
+  requireAcknowledgement: true,
+} as const;
+
 it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)", async (code) => {
   const { router, sessions } = makeRouter();
   try {
@@ -126,7 +135,7 @@ it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)"
     session.sent.length = 0;
     const send = session.sendCommand.bind(session);
     session.behaviour = "silent";
-    const payload = { x: 0, y: 0, w: 0, h: 0, offset: false, orgZoom: 0, dstZoom: 3 };
+    const { payload } = acknowledgedZoom;
     vi.spyOn(session, "sendCommand").mockImplementation((packet) => {
       const { segment, channel } = parsePortalHeader(packet)!;
       const accepted = send(packet);
@@ -148,14 +157,7 @@ it.each([0, -17, undefined])("sends one zoom and requires a command result (%s)"
       });
       return accepted;
     });
-    const outcome = router.dispatchCommand(CAMERA, {
-      kind: "set-payload",
-      cmd: 6203,
-      channel: 2,
-      mValue3: 0,
-      payload,
-      requireAcknowledgement: true,
-    });
+    const outcome = router.dispatchCommand(CAMERA, acknowledgedZoom);
     if (code === 0) await expect(outcome).resolves.toBeUndefined();
     else await expect(outcome).rejects.toThrow(code === undefined ? /ACK timed out/ : /rejected cmd 6203/);
     expect(session.sent.map(sent)).toEqual([
@@ -643,42 +645,38 @@ describe("RtcCommandRouter", () => {
     }
   });
 
-  it("expires a queued command without transmitting it after the preceding information read completes", async () => {
-    const { router, sessions } = makeRouter({ commandTimeoutMs: 15, ackTimeoutMs: 100 });
-    try {
-      const read = router.refreshInformation(SN, { timeoutMs: 200 });
-      void read.catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      const session = sessions[0]!;
-      expect(parsePortalHeader(session.sent[0]!)?.commandId).toBe(1103);
-      await expect(
-        router.dispatchCommand(CAMERA, {
-          kind: "set-json",
-          param: 1400,
-          data: { value: 0 },
-          channel: 2,
-        }),
-      ).rejects.toThrow(/timed out before send/);
-      expect(session.sent).toHaveLength(1);
-      expect(router.getCommandDiagnostics().lastFailure).toMatchObject({
-        phase: "queue",
-        outcome: "expired_before_send",
-        sessionGeneration: 1,
-        expectedChannel: 2,
-        sendAttemptedAtMs: null,
-        headerSamples: [],
-      });
-      const data = Buffer.from(JSON.stringify({ params: [] }));
-      session.emit("commandData", Buffer.concat([buildPortalHeader(1103, data.length, 2, 0, 0), data]), 3);
-      await read;
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(session.sent).toHaveLength(1);
-      await router.dispatchCommand(SN, arming(1));
-      expect(session.sent).toHaveLength(2);
-    } finally {
-      router.close();
-    }
-  });
+  it.each([{ kind: "set-json", param: 1400, data: { value: 0 }, channel: 2 } as const, acknowledgedZoom])(
+    "expires queued $kind without transmitting after the preceding information read completes",
+    async (command) => {
+      const { router, sessions } = makeRouter({ commandTimeoutMs: 15, ackTimeoutMs: 100 });
+      try {
+        const read = router.refreshInformation(SN, { timeoutMs: 200 });
+        void read.catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const session = sessions[0]!;
+        expect(parsePortalHeader(session.sent[0]!)?.commandId).toBe(1103);
+        await expect(router.dispatchCommand(CAMERA, command)).rejects.toThrow(/timed out before send/);
+        expect(session.sent).toHaveLength(1);
+        expect(router.getCommandDiagnostics().lastFailure).toMatchObject({
+          phase: "queue",
+          outcome: "expired_before_send",
+          sessionGeneration: 1,
+          expectedChannel: 2,
+          sendAttemptedAtMs: null,
+          headerSamples: [],
+        });
+        const data = Buffer.from(JSON.stringify({ params: [] }));
+        session.emit("commandData", Buffer.concat([buildPortalHeader(1103, data.length, 2, 0, 0), data]), 3);
+        await read;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(session.sent).toHaveLength(1);
+        await router.dispatchCommand(SN, arming(1));
+        expect(session.sent).toHaveLength(2);
+      } finally {
+        router.close();
+      }
+    },
+  );
 
   it("bounds an in-flight ACK wait without replay, leaking listeners or closing another lease", async () => {
     const { router, sessions } = makeRouter({ commandTimeoutMs: 15, ackTimeoutMs: 100 });
@@ -712,7 +710,7 @@ describe("RtcCommandRouter", () => {
     FakeSession.connectMode = "hang";
     try {
       const { router, sessions } = makeRouter({ commandTimeoutMs: 10, connectTimeoutMs: 200 });
-      await expect(router.dispatchCommand(SN, arming(1))).rejects.toThrow(/timed out before send/);
+      await expect(router.dispatchCommand(CAMERA, acknowledgedZoom)).rejects.toThrow(/timed out before send/);
       expect(sessions[0]!.sent).toHaveLength(0);
       expect(sessions[0]!.closed).toBe(true);
       expect(sessions[0]!.eventNames()).toHaveLength(0);

@@ -1,4 +1,5 @@
 /** Modified for genomez S1 experimental source preview, 2026-10-14. */
+import { isLensZoomModel } from "../device-family.js";
 import { DeviceType } from "../device-types.js";
 import { actionNamespace, setJson, setPayload } from "./access.js";
 import { method, propertiesOf, type Members, type Surface } from "./members.js";
@@ -170,12 +171,16 @@ export const PTZ_ROTATE = { left: 1, right: 2, up: 3, down: 4 } as const;
  * is dual-lens BY DEFINITION, so a direct model-code match is authoritative evidence too, independent
  * of whatever the cloud happened to sync for this device. */
 const ZOOM_EVIDENCE_PARAMS = [6204, 6205];
-const ZOOM_MODEL_HINT = /^T8170\b|^T8425\b|S340/i;
 
 /** True when this device has zoom evidence — either the dual-lens params, or a model code known to be
- * dual-lens by definition (see {@link ZOOM_MODEL_HINT}'s doc note on why params alone aren't enough). */
+ * dual-lens by definition. */
 function hasZoomEvidence(ctx: CommandContext): boolean {
-  return ZOOM_EVIDENCE_PARAMS.some((p) => ctx.paramIds.has(p)) || (!!ctx.model && ZOOM_MODEL_HINT.test(ctx.model));
+  const model = ctx.model ?? "";
+  return (
+    ZOOM_EVIDENCE_PARAMS.some((p) => ctx.paramIds.has(p)) ||
+    isLensZoomModel(/^T\d{4}\b/i.exec(model)?.[0]) ||
+    /S340/i.test(model)
+  );
 }
 
 /**
@@ -516,6 +521,7 @@ export const PTZ: CapabilityModule = {
       DeviceType.FLOODLIGHT_CAMERA_8425,
     ],
     modelHints: [/pan.?tilt|\bpt\b|S3[45]0|indoor.?pt/i],
+    detect: (rec) => isLensZoomModel(rec.model),
   },
   emits: ["ptzNotify", "lensZoomChanged"],
   /**

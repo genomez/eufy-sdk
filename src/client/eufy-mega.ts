@@ -180,7 +180,14 @@ import {
   type DeviceInspection,
   type RawParams,
 } from "../model/index.js";
-import { isHomeBase, isStation9000, isT8214OnT9000, isT8416OnT9000, isT8425OnT9000 } from "../model/device-family.js";
+import {
+  isHomeBase,
+  isLensZoomModel,
+  isStation9000,
+  isT8214OnT9000,
+  isT8416OnT9000,
+  isT8425OnT9000,
+} from "../model/device-family.js";
 import { paramDef, namespaceForCodec } from "../model/param-namespace.js";
 import { DeviceRegistry, type DeviceRecord, type ParamChange } from "./device-registry.js";
 import type {
@@ -1328,7 +1335,7 @@ export class EufyMega extends EventEmitter {
     const roster = this.registry.list();
     const device = roster.find((row) => row.sn === deviceSn);
     const station = roster.find((row) => row.sn === stationSn);
-    if (device?.model?.toUpperCase() !== "T8425" || !station || !RtcCommandRouter.claimsDevice(station)) return;
+    if (!isLensZoomModel(device?.model) || !station || !RtcCommandRouter.claimsDevice(station)) return;
     const conflicts = this.registry.conflicts();
     if (conflicts.includes(deviceSn) || conflicts.includes(stationSn)) return;
     const capabilities = this.registry.capabilitiesForDevice(deviceSn);

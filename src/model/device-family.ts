@@ -136,6 +136,10 @@ export const isT8416OnT9000 = (model?: string, stationModel?: string): boolean =
 /** The exact camera and station models with verified View Mode. */
 export const isT8425OnT9000 = (model?: string, stationModel?: string): boolean =>
   model?.toUpperCase() === "T8425" && stationModel?.toUpperCase() === "T9000";
+/** Dual-lens pan-tilt models enabled for portal picture-zoom reports. */
+const LENS_ZOOM_MODELS = new Set(["T8425", "T8416", "T8170"]);
+export const isLensZoomModel = (model?: string): boolean =>
+  model !== undefined && LENS_ZOOM_MODELS.has(model.toUpperCase());
 /** Wired doorbell (DeviceType.DOORBELL). */
 export const isWiredDoorbell = (ctx: FamilyContext): boolean => ctx.deviceType === DeviceType.DOORBELL;
 
