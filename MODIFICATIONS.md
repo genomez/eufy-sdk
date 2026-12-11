@@ -1,3 +1,42 @@
+# S1 experimental.20 modifications
+
+Modified on 2026-12-11. Adds acknowledged dual-lens zoom, scopes pan and tilt to hardware evidence, and checks push-image ownership.
+
+Changed paths since experimental.19
+
+- `BUILD_PROVENANCE.json`
+- `MODIFICATIONS.md`
+- `PUBLICATION.json`
+- `README.md`
+- `RELEASE_NOTES.md`
+- `SOURCE_MANIFEST.json`
+- `package-lock.json`
+- `package.json`
+- `src/client/__tests__/lens-zoom.spec.ts`
+- `src/client/__tests__/stored-snapshot-lifecycle.spec.ts`
+- `src/client/__tests__/view-mode.spec.ts`
+- `src/client/eufy-mega.ts`
+- `src/core/contracts.ts`
+- `src/model/__tests__/model.spec.ts`
+- `src/model/capabilities/__tests__/decode-event.spec.ts`
+- `src/model/capabilities/__tests__/manifest.spec.ts`
+- `src/model/capabilities/__tests__/ptz.spec.ts`
+- `src/model/capabilities/index.ts`
+- `src/model/capabilities/ptz.ts`
+- `src/model/device-family.ts`
+- `src/transport/__tests__/thumbnail-diagnostics.spec.ts`
+- `src/transport/http/__tests__/decode_v1.spec.ts`
+- `src/transport/http/__tests__/decode_v2.spec.ts`
+- `src/transport/http/decodeImageV1.ts`
+- `src/transport/http/mega-client.ts`
+- `src/transport/rtc/__tests__/command-router.spec.ts`
+- `src/transport/rtc/__tests__/connection-diagnostics.spec.ts`
+- `src/transport/rtc/__tests__/live.spec.ts`
+- `src/transport/rtc/command-router.ts`
+- `src/transport/thumbnail-diagnostics.ts`
+
+## Earlier modifications
+
 # S1 experimental.19 modifications
 
 Modified by genomez on 2026-12-08. Adds confirmed View Mode and observation for three camera models paired with a T9000.
