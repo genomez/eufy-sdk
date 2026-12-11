@@ -1,6 +1,6 @@
 # S1 experimental.20 modifications
 
-Modified on 2026-12-11. Adds acknowledged dual-lens zoom, scopes pan and tilt to hardware evidence, and checks push-image ownership.
+Modified by genomez on 2026-12-11. Adds acknowledged dual-lens zoom, scopes pan and tilt to hardware evidence, and checks push-image ownership.
 
 Changed paths since experimental.19
 
